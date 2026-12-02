@@ -1,0 +1,807 @@
+#!/usr/bin/env python3
+# -*- encoding: utf-8 -*-
+"""病灶框选主窗口。只保留阅片、拉框、41% SUVmax 和保存。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressDialog,
+    QPushButton,
+    QRadioButton,
+    QSlider,
+    QSpinBox,
+    QSplitter,
+    QStatusBar,
+    QTableWidget,
+    QTableWidgetItem,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from geometry import Box, map_index
+from logging_setup import get_logger, log_file
+from segment import FRACTION, segment_suv41, self_check
+from storage import (
+    acquire_lock,
+    has_saved_mask,
+    lesion_from_box,
+    list_patients,
+    load_annotations,
+    release_lock,
+    save_annotations,
+    write_lock,
+)
+from viewer import PlaneView, slice_rgb
+from volume import StudyVolume, load_study
+
+_LOG = get_logger("bbox_gui.ui")
+VERSION = "1.0.0"
+
+_STYLE = """
+QMainWindow, QWidget { background: #161616; color: #e8e8e8; }
+QTreeWidget, QTableWidget, QPlainTextEdit { background: #1e1e1e; border: 1px solid #333; }
+QGroupBox { border: 1px solid #3a3a3a; margin-top: 10px; padding: 8px; }
+QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; color: #b8d4ff; }
+QPushButton { background: #2b4c7e; border: none; padding: 6px 10px; border-radius: 3px; }
+QPushButton:hover { background: #3a64a8; }
+QPushButton:disabled { background: #333; color: #777; }
+QComboBox, QDoubleSpinBox, QSpinBox { background: #222; border: 1px solid #444; padding: 2px 6px; }
+QHeaderView::section { background: #2a2a2a; color: #ddd; padding: 4px; border: 0; }
+QStatusBar { background: #111; color: #ddd; }
+QMenuBar { background: #1a1a1a; color: #ddd; }
+QMenuBar::item:selected { background: #2b4c7e; }
+QRadioButton { spacing: 6px; }
+"""
+
+
+class _LoadWorker(QThread):
+    failed = Signal(str)
+    loaded = Signal()
+
+    def __init__(self, folder: Path) -> None:
+        super().__init__()
+        self.folder = Path(folder)
+        self.study: StudyVolume | None = None
+
+    def run(self) -> None:
+        try:
+            self.study = load_study(self.folder)
+            self.loaded.emit()
+        except Exception as exc:
+            _LOG.exception("读取患者失败：%s", self.folder)
+            self.failed.emit(str(exc))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, data_root: Path, *, debug: bool = False) -> None:
+        super().__init__()
+        self.setWindowTitle(f"病灶框选 {VERSION}")
+        self.resize(1500, 900)
+        self.setStyleSheet(_STYLE)
+        self.data_root = Path(data_root)
+        self.debug = debug
+        self.study: StudyVolume | None = None
+        self.lesions: list = []
+        self._box: Box | None = None
+        self._selected: int | None = None
+        self._dirty = False
+        self._gesture_reset: bool | None = None
+        self._ijk = (0, 0, 0)
+        self._fit_needed = False
+        self._worker: _LoadWorker | None = None
+        self._progress: QProgressDialog | None = None
+        self._mode = "fusion"
+        self._build_ui()
+        self._build_menu()
+        self._restore_settings()
+        self.reload_patients()
+        if self.debug:
+            self.act_debug.setChecked(True)
+            self._debug_box.show()
+
+    def _build_ui(self) -> None:
+        self.browser = QTreeWidget()
+        self.browser.setHeaderLabels(["患者 / 检查", "状态"])
+        self.browser.setColumnWidth(0, 170)
+        self.browser.setSortingEnabled(False)
+        self.browser.header().setSectionsClickable(False)
+        self.browser.itemSelectionChanged.connect(self._on_patient_selected)
+        left = QWidget()
+        left_l = QVBoxLayout(left)
+        left_l.setContentsMargins(6, 6, 6, 6)
+        left_l.addWidget(QLabel("患者"))
+        left_l.addWidget(self.browser, 1)
+
+        self.axial = PlaneView("axial", "轴位", "R", "L")
+        self.coronal = PlaneView("coronal", "冠状位", "R", "L")
+        self.sagittal = PlaneView("sagittal", "矢状位", "P", "A")
+        self.views = (self.axial, self.coronal, self.sagittal)
+        for view in self.views:
+            view.slice_changed.connect(self._on_slice)
+            view.crosshair.connect(self._on_crosshair)
+            view.box_dragged.connect(self._on_box_drag)
+        center = QWidget()
+        center_l = QHBoxLayout(center)
+        center_l.setContentsMargins(0, 0, 0, 0)
+        for view in self.views:
+            center_l.addWidget(view, 1)
+
+        self._hint = QLabel(
+            "左键拖动拉框。换到另外两个断面继续拖，改的是同一个框的第三个方向。"
+            "拉好后点「新建病灶」。编号从 1 递增，删除不改其他编号。最后点「保存」。"
+        )
+        self._hint.setWordWrap(True)
+
+        right = QWidget()
+        right_l = QVBoxLayout(right)
+        right_l.setContentsMargins(6, 6, 6, 6)
+        right_l.addWidget(self._display_box())
+        right_l.addWidget(self._window_box())
+        right_l.addWidget(self._action_box())
+        right_l.addWidget(self._lesion_box(), 1)
+
+        split = QSplitter()
+        split.addWidget(left)
+        split.addWidget(center)
+        split.addWidget(right)
+        split.setStretchFactor(1, 1)
+        split.setSizes([230, 980, 320])
+        wrap = QWidget()
+        wrap_l = QVBoxLayout(wrap)
+        wrap_l.setContentsMargins(0, 0, 0, 0)
+        wrap_l.addWidget(split, 1)
+        wrap_l.addWidget(self._hint)
+        self.setCentralWidget(wrap)
+        self.setStatusBar(QStatusBar())
+        self._debug_box = QPlainTextEdit()
+        self._debug_box.setReadOnly(True)
+        self._debug_box.setMaximumHeight(140)
+        self._debug_box.hide()
+        wrap_l.addWidget(self._debug_box)
+
+    def _display_box(self) -> QGroupBox:
+        box = QGroupBox("显示")
+        form = QFormLayout(box)
+        row = QHBoxLayout()
+        self.mode_group = QButtonGroup(self)
+        self._mode_buttons = {}
+        for text, key in (("CT", "ct"), ("PET", "pet"), ("融合", "fusion")):
+            button = QRadioButton(text)
+            self.mode_group.addButton(button)
+            self._mode_buttons[key] = button
+            row.addWidget(button)
+            button.toggled.connect(lambda on, name=key: on and self._set_mode(name))
+        self._mode_buttons["fusion"].setChecked(True)
+        form.addRow("图像", row)
+        self.fusion = QSlider(Qt.Orientation.Horizontal)
+        self.fusion.setRange(0, 100)
+        self.fusion.setValue(45)
+        self.fusion.valueChanged.connect(lambda *_: self._refresh())
+        form.addRow("融合比例", self.fusion)
+        self.zoom = QSlider(Qt.Orientation.Horizontal)
+        self.zoom.setRange(50, 400)
+        self.zoom.setValue(100)
+        self.zoom.valueChanged.connect(self._on_zoom)
+        form.addRow("缩放 %", self.zoom)
+        self.wheel = QSpinBox()
+        self.wheel.setRange(1, 10)
+        self.wheel.setValue(1)
+        self.wheel.setToolTip("滚轮每格翻动的层数。1 表示一格一层。")
+        self.wheel.valueChanged.connect(self._on_wheel)
+        form.addRow("滚轮每格层数", self.wheel)
+        return box
+
+    def _window_box(self) -> QGroupBox:
+        box = QGroupBox("窗宽窗位 / SUV")
+        form = QFormLayout(box)
+        self.wl = QDoubleSpinBox()
+        self.wl.setRange(-2000, 3000)
+        self.wl.setDecimals(0)
+        self.wl.setValue(40)
+        self.ww = QDoubleSpinBox()
+        self.ww.setRange(1, 4000)
+        self.ww.setDecimals(0)
+        self.ww.setValue(400)
+        self.wl.valueChanged.connect(lambda *_: self._refresh())
+        self.ww.valueChanged.connect(lambda *_: self._refresh())
+        presets = QHBoxLayout()
+        for text, wl, ww in (("软组织", 40, 400), ("肺窗", -600, 1500), ("骨窗", 300, 1500)):
+            button = QPushButton(text)
+            button.clicked.connect(lambda *_a, a=wl, b=ww: self._set_window(a, b))
+            presets.addWidget(button)
+        form.addRow("CT 预设", presets)
+        form.addRow("WL", self.wl)
+        form.addRow("WW", self.ww)
+        self.suv_min = QDoubleSpinBox()
+        self.suv_max = QDoubleSpinBox()
+        for spin, value, lo, hi in (
+            (self.suv_min, 0.0, -5.0, 50.0),
+            (self.suv_max, 10.0, 0.1, 200.0),
+        ):
+            spin.setRange(lo, hi)
+            spin.setDecimals(1)
+            spin.setValue(value)
+            spin.valueChanged.connect(lambda *_: self._refresh())
+        form.addRow("SUV 最小", self.suv_min)
+        form.addRow("SUV 最大", self.suv_max)
+        return box
+
+    def _action_box(self) -> QGroupBox:
+        box = QGroupBox("当前框")
+        layout = QVBoxLayout(box)
+        self.box_info = QLabel("还没有框。在图像上按住左键拖出一个矩形。")
+        self.box_info.setWordWrap(True)
+        layout.addWidget(self.box_info)
+        self.btn_new = QPushButton("用当前框新建病灶（41% SUVmax）")
+        self.btn_update = QPushButton("用当前框更新选中病灶")
+        self.btn_delete = QPushButton("删除选中病灶")
+        self.btn_clear = QPushButton("清除当前框")
+        self.btn_save = QPushButton("保存")
+        self.btn_new.clicked.connect(self._new_lesion)
+        self.btn_update.clicked.connect(self._update_lesion)
+        self.btn_delete.clicked.connect(self._delete_lesion)
+        self.btn_clear.clicked.connect(self._clear_box)
+        self.btn_save.clicked.connect(self._save)
+        for button in (self.btn_new, self.btn_update, self.btn_delete, self.btn_clear, self.btn_save):
+            layout.addWidget(button)
+        return box
+
+    def _lesion_box(self) -> QGroupBox:
+        box = QGroupBox("病灶")
+        layout = QVBoxLayout(box)
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["编号", "CT 的 k", "SUVmax", "体素"])
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSortingEnabled(False)
+        self.table.horizontalHeader().setSectionsClickable(False)
+        self.table.itemSelectionChanged.connect(self._on_lesion_row)
+        layout.addWidget(self.table)
+        return box
+
+    def _build_menu(self) -> None:
+        file_menu = self.menuBar().addMenu("文件")
+        open_dir = QAction("打开数据目录…", self)
+        open_dir.triggered.connect(self._choose_root)
+        save = QAction("保存", self)
+        save.setShortcut(QKeySequence.StandardKey.Save)
+        save.triggered.connect(self._save)
+        file_menu.addAction(open_dir)
+        file_menu.addAction(save)
+        file_menu.addSeparator()
+        quit_act = QAction("退出", self)
+        quit_act.triggered.connect(self.close)
+        file_menu.addAction(quit_act)
+
+        debug_menu = self.menuBar().addMenu("调试")
+        self.act_debug = QAction("调试模式", self)
+        self.act_debug.setCheckable(True)
+        self.act_debug.toggled.connect(self._set_debug)
+        check = QAction("运行分割自检", self)
+        check.triggered.connect(self._run_self_check)
+        show_log = QAction("打开日志文件位置", self)
+        show_log.triggered.connect(self._show_log)
+        debug_menu.addAction(self.act_debug)
+        debug_menu.addAction(check)
+        debug_menu.addAction(show_log)
+
+        help_menu = self.menuBar().addMenu("帮助")
+        about = QAction("关于本软件", self)
+        about.triggered.connect(self._about)
+        help_menu.addAction(about)
+
+    def reload_patients(self) -> None:
+        chosen = None
+        current = self.browser.currentItem()
+        if current is not None:
+            chosen = current.data(0, Qt.ItemDataRole.UserRole)
+        self.browser.blockSignals(True)
+        self.browser.clear()
+        for folder in list_patients(self.data_root):
+            patient_id, study_date = _split_name(folder)
+            label = f"{patient_id}  {study_date}".strip()
+            item = QTreeWidgetItem([label, "已保存" if has_saved_mask(folder) else "未勾画"])
+            item.setData(0, Qt.ItemDataRole.UserRole, str(folder))
+            self.browser.addTopLevelItem(item)
+            if chosen and str(folder) == chosen:
+                self.browser.setCurrentItem(item)
+        self.browser.blockSignals(False)
+        self.statusBar().showMessage(f"{self.data_root}  ·  {self.browser.topLevelItemCount()} 名患者")
+
+    def load_patient(self, folder: Path, *, sync: bool = False) -> bool:
+        """sync=True 时在当前线程读取，供测试使用。"""
+        if not self._resolve_dirty():
+            return False
+        folder = Path(folder)
+        locked, who = acquire_lock(folder)
+        if locked and not sync:
+            answer = QMessageBox.question(
+                self, "患者正在被编辑",
+                f"{who}\n\n两个人同时改同一名患者会互相覆盖。仍要打开吗？",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+        if self.study is not None:
+            release_lock(self.study.folder)
+        if sync:
+            try:
+                study = load_study(folder)
+            except Exception as exc:
+                _LOG.exception("读取患者失败：%s", folder)
+                QMessageBox.warning(self, "无法读取", str(exc))
+                return False
+            self._install_study(study)
+            return True
+        self._begin_async_load(folder)
+        return True
+
+    def _begin_async_load(self, folder: Path) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self.statusBar().showMessage("上一名患者还在读取，请稍候")
+            return
+        self.browser.setEnabled(False)
+        self._progress = QProgressDialog(
+            "正在读取原始 CT，并把 PET 线性插值到 CT 网格…", None, 0, 0, self
+        )
+        self._progress.setWindowTitle("读取")
+        self._progress.setCancelButton(None)
+        self._progress.setWindowModality(Qt.WindowModality.WindowModal)
+        self._progress.show()
+        self._worker = _LoadWorker(folder)
+        self._worker.loaded.connect(self._on_worker_ok)
+        self._worker.failed.connect(self._on_worker_fail)
+        self._worker.start()
+
+    def _on_worker_ok(self) -> None:
+        study = self._worker.study if self._worker is not None else None
+        self._close_progress()
+        if study is None:
+            return
+        self._install_study(study)
+
+    def _on_worker_fail(self, message: str) -> None:
+        self._close_progress()
+        if self.study is None:
+            self.browser.blockSignals(True)
+            self.browser.clearSelection()
+            self.browser.blockSignals(False)
+        else:
+            self._reselect_current()
+        QMessageBox.warning(self, "无法读取", f"{message}\n\n详细原因已写入：\n{log_file()}")
+
+    def _close_progress(self) -> None:
+        self.browser.setEnabled(True)
+        if self._progress is not None:
+            self._progress.close()
+            self._progress = None
+
+    def _install_study(self, study: StudyVolume) -> None:
+        try:
+            lesions, mask, note = load_annotations(study)
+        except Exception as exc:
+            _LOG.exception("读取已有勾画失败：%s", study.folder)
+            QMessageBox.warning(self, "已有勾画无法读取", f"{exc}\n\n日志：{log_file()}")
+            lesions, mask, note = [], np.zeros(study.ct.shape, dtype=np.uint16), ""
+        study.mask = mask
+        self.study = study
+        self.lesions = lesions
+        self._box = lesions[0].box if lesions else None
+        self._selected = lesions[0].lesion_id if lesions else None
+        self._dirty = False
+        self._gesture_reset = None
+        self._ijk = tuple(int(n // 2) for n in study.ct.shape)
+        if self._box is not None:
+            region = self._box.normalized()
+            self._ijk = (region.i0, region.j0, region.k0)
+        self._fit_needed = True
+        self.zoom.setValue(100)
+        write_lock(study.folder)
+        self._fill_table()
+        self._refresh()
+        text = f"已打开 {study.patient_id}  {study.study_date}  CT {study.shape_original}"
+        if note:
+            text += "  ·  " + note
+        self.statusBar().showMessage(text)
+        _LOG.info("%s  已有病灶 %d", text, len(lesions))
+
+    def _on_patient_selected(self) -> None:
+        item = self.browser.currentItem()
+        if item is None:
+            return
+        folder = Path(item.data(0, Qt.ItemDataRole.UserRole))
+        if self.study is not None and folder == self.study.folder:
+            return
+        if not self.load_patient(folder):
+            self._reselect_current()
+
+    def _reselect_current(self) -> None:
+        if self.study is None:
+            return
+        self.browser.blockSignals(True)
+        for row in range(self.browser.topLevelItemCount()):
+            item = self.browser.topLevelItem(row)
+            if item and item.data(0, Qt.ItemDataRole.UserRole) == str(self.study.folder):
+                self.browser.setCurrentItem(item)
+                break
+        self.browser.blockSignals(False)
+
+    def _style(self) -> dict:
+        return {
+            "mode": self._mode,
+            "wl": float(self.wl.value()),
+            "ww": float(self.ww.value()),
+            "suv_min": float(self.suv_min.value()),
+            "suv_max": max(float(self.suv_max.value()), float(self.suv_min.value()) + 0.1),
+            "fusion": float(self.fusion.value()) / 100.0,
+            "selected_label": int(self._selected or 0),
+        }
+
+    def _refresh(self) -> None:
+        study = self.study
+        if study is None:
+            return
+        i, j, k = self._ijk
+        shape = study.ct.shape
+        sx, sy, sz = study.spacing
+        planes = (
+            (self.axial, "axial", sx, sy, shape[2] - 1, f"轴位  {k + 1}/{shape[2]}"),
+            (self.coronal, "coronal", sx, sz, shape[1] - 1, f"冠状位  {j + 1}/{shape[1]}"),
+            (self.sagittal, "sagittal", sy, sz, shape[0] - 1, f"矢状位  {i + 1}/{shape[0]}"),
+        )
+        style = self._style()
+        for view, plane, col_mm, row_mm, maximum, title in planes:
+            rgb = slice_rgb(study.ct, study.pet, study.mask, plane, i, j, k, **style)
+            view.set_image(rgb, shape, (i, j, k), col_mm, row_mm, maximum, title)
+            if self._fit_needed:
+                view.box.autoRange()
+                view.fit_range = view.box.viewRange()
+            view.show_crosshair(i, j, k)
+            view.show_box(self._box, i, j, k)
+        self._fit_needed = False
+        self._update_box_info()
+        self._update_status()
+
+    def _update_box_info(self) -> None:
+        if self.study is None or self._box is None:
+            self.box_info.setText("还没有框。在图像上按住左键拖出一个矩形。")
+            self.btn_new.setEnabled(False)
+            self.btn_update.setEnabled(False)
+            return
+        region = self._box.normalized()
+        sub = self.study.pet[region.i0:region.i1 + 1, region.j0:region.j1 + 1, region.k0:region.k1 + 1]
+        finite = sub[np.isfinite(sub)]
+        suv_max = float(finite.max()) if finite.size else 0.0
+        ct_box = _ct_box(self.study, region)
+        self.box_info.setText(
+            f"CT 体素（从 0 计，含两端）\n"
+            f"i {ct_box[0]}–{ct_box[1]}   j {ct_box[2]}–{ct_box[3]}   k {ct_box[4]}–{ct_box[5]}\n"
+            f"框内 SUVmax {suv_max:.2f}，41% 阈值 {FRACTION * max(suv_max, 0):.2f}"
+        )
+        self.btn_new.setEnabled(True)
+        self.btn_update.setEnabled(self._selected is not None)
+
+    def _update_status(self) -> None:
+        study = self.study
+        if study is None:
+            return
+        i, j, k = self._ijk
+        ci, cj, ck = map_index((i, j, k), study.ct.shape, study.ornt_can_to_orig)
+        hu = float(study.ct[i, j, k])
+        suv = float(study.pet[i, j, k])
+        text = (
+            f"{study.patient_id}  {study.study_date}   "
+            f"CT体素 ({ci}, {cj}, {ck})   HU {hu:.0f}   SUV {suv:.2f}"
+        )
+        if self.debug:
+            text += f"   显示网格 ({i}, {j}, {k})"
+        self.statusBar().showMessage(text)
+
+    def _on_slice(self, plane: str, index: int) -> None:
+        i, j, k = self._ijk
+        if plane == "axial":
+            k = index
+        elif plane == "coronal":
+            j = index
+        else:
+            i = index
+        self._ijk = (i, j, k)
+        self._refresh()
+
+    def _on_crosshair(self, _plane: str, i: int, j: int, k: int) -> None:
+        self._ijk = (i, j, k)
+        self._refresh()
+
+    def _on_box_drag(self, plane: str, start: tuple, end: tuple, finished: bool) -> None:
+        if self._gesture_reset is None:
+            self._gesture_reset = self._box is None
+        current = self._box or Box(start[0], start[0], start[1], start[1], start[2], start[2])
+        self._box = current.apply_drag(plane, start, end, reset_fixed=self._gesture_reset)
+        if finished:
+            self._gesture_reset = None
+            _LOG.debug("框 %s %s -> %s", plane, start, self._box)
+        self._refresh()
+
+    def _clear_box(self) -> None:
+        self._box = None
+        self._gesture_reset = None
+        self._refresh()
+
+    def _new_lesion(self) -> None:
+        self._commit_box(None)
+
+    def _update_lesion(self) -> None:
+        if self._selected is None:
+            QMessageBox.information(self, "更新病灶", "请先在下方表格里选中一个病灶。")
+            return
+        self._commit_box(self._selected)
+
+    def _commit_box(self, replace_id: int | None) -> None:
+        if self.study is None or self._box is None:
+            return
+        result = segment_suv41(self.study.pet, self._box)
+        if result.voxel_count <= 0:
+            _LOG.warning("41%% 分割没有体素，患者 %s", self.study.patient_id)
+            QMessageBox.information(
+                self, "没有病灶",
+                "这个框里没有 SUV > 0 的摄取，或者 41% SUVmax 没有留下相连的体素。框没有写入。",
+            )
+            return
+        if replace_id is None:
+            lesion_id = max((item.lesion_id for item in self.lesions), default=0) + 1
+        else:
+            lesion_id = int(replace_id)
+            self.study.mask[self.study.mask == lesion_id] = 0
+        self.study.mask[result.component] = np.uint16(lesion_id)
+        lesion = lesion_from_box(
+            self.study, lesion_id, self._box, result.suv_max, result.threshold, result.voxel_count
+        )
+        self.lesions = [item for item in self.lesions if item.lesion_id != lesion_id]
+        self.lesions.append(lesion)
+        self.lesions.sort(key=lambda item: item.lesion_id)
+        for item in self.lesions:
+            item.voxel_count = int(np.count_nonzero(self.study.mask == item.lesion_id))
+        self._selected = lesion_id
+        self._dirty = True
+        self._fill_table()
+        self._refresh()
+        self.statusBar().showMessage(
+            f"病灶 {lesion_id}  体素 {lesion.voxel_count}  SUVmax {result.suv_max:.2f}  "
+            f"阈值 {result.threshold:.2f}  ·  尚未保存"
+        )
+
+    def _delete_lesion(self) -> None:
+        if self.study is None or self._selected is None:
+            return
+        answer = QMessageBox.question(self, "删除病灶", f"删除病灶 {self._selected}？其他病灶的编号不变。")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.study.mask[self.study.mask == self._selected] = 0
+        self.lesions = [item for item in self.lesions if item.lesion_id != self._selected]
+        self._selected = self.lesions[0].lesion_id if self.lesions else None
+        self._box = self.lesions[0].box if self.lesions else None
+        self._dirty = True
+        self._fill_table()
+        self._refresh()
+
+    def _save(self) -> bool:
+        if self.study is None:
+            return False
+        try:
+            table, nii = save_annotations(self.study, self.lesions, self.study.mask)
+        except Exception as exc:
+            _LOG.exception("保存失败：%s", self.study.folder)
+            QMessageBox.warning(self, "保存失败", f"{exc}\n\n日志：{log_file()}")
+            return False
+        self._dirty = False
+        self._set_patient_status(self.study.folder, "已保存")
+        self.statusBar().showMessage(f"已保存 {table.name} 和 {nii.name}")
+        _LOG.info("已保存 %s 和 %s，病灶 %d", table, nii, len(self.lesions))
+        return True
+
+    def _set_patient_status(self, folder: Path, text: str) -> None:
+        for row in range(self.browser.topLevelItemCount()):
+            item = self.browser.topLevelItem(row)
+            if item and item.data(0, Qt.ItemDataRole.UserRole) == str(folder):
+                item.setText(1, text)
+                return
+
+    def _fill_table(self) -> None:
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(self.lesions))
+        selected_row = -1
+        for row, lesion in enumerate(self.lesions):
+            values = [
+                str(lesion.lesion_id),
+                f"{lesion.ct_k_min}–{lesion.ct_k_max}",
+                f"{lesion.suv_max:.2f}",
+                str(lesion.voxel_count),
+            ]
+            for col, value in enumerate(values):
+                self.table.setItem(row, col, QTableWidgetItem(value))
+            if lesion.lesion_id == self._selected:
+                selected_row = row
+        if selected_row >= 0:
+            self.table.selectRow(selected_row)
+        self.table.blockSignals(False)
+        self.btn_delete.setEnabled(self._selected is not None)
+        self.btn_update.setEnabled(self._selected is not None and self._box is not None)
+
+    def _on_lesion_row(self) -> None:
+        row = self.table.currentRow()
+        if row < 0 or row >= len(self.lesions):
+            return
+        lesion = self.lesions[row]
+        self._selected = lesion.lesion_id
+        self._box = lesion.box
+        region = lesion.box.normalized()
+        self._ijk = (
+            int((region.i0 + region.i1) / 2),
+            int((region.j0 + region.j1) / 2),
+            int((region.k0 + region.k1) / 2),
+        )
+        self._refresh()
+
+    def _set_mode(self, mode: str) -> None:
+        self._mode = mode
+        self._refresh()
+
+    def _set_window(self, wl: float, ww: float) -> None:
+        self.wl.setValue(wl)
+        self.ww.setValue(ww)
+
+    def _on_zoom(self, percent: int) -> None:
+        for view in self.views:
+            fit = getattr(view, "fit_range", None)
+            if not fit:
+                continue
+            (x0, x1), (y0, y1) = fit
+            current = view.box.viewRange()
+            cx = sum(current[0]) / 2.0
+            cy = sum(current[1]) / 2.0
+            width = (x1 - x0) * 100.0 / max(int(percent), 1)
+            height = (y1 - y0) * 100.0 / max(int(percent), 1)
+            view.box.setRange(
+                xRange=(cx - width / 2.0, cx + width / 2.0),
+                yRange=(cy - height / 2.0, cy + height / 2.0),
+                padding=0,
+            )
+
+    def _on_wheel(self, count: int) -> None:
+        for view in self.views:
+            view.set_wheel_slices(count)
+
+    def _resolve_dirty(self) -> bool:
+        if not self._dirty:
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("未保存")
+        box.setText("这名患者的病灶还没有保存。")
+        save = box.addButton("保存", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("不保存", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked == cancel:
+            return False
+        if clicked == save:
+            return self._save()
+        self._dirty = False
+        return True
+
+    def _choose_root(self) -> None:
+        selected = QFileDialog.getExistingDirectory(self, "打开数据目录", str(self.data_root))
+        if not selected:
+            return
+        if not self._resolve_dirty():
+            return
+        if self.study is not None:
+            release_lock(self.study.folder)
+            self.study = None
+        self.data_root = Path(selected)
+        self.reload_patients()
+        self._store_settings()
+
+    def _set_debug(self, on: bool) -> None:
+        self.debug = bool(on)
+        _LOG.setLevel(10 if on else 20)
+        self._debug_box.setVisible(on)
+        if on:
+            self._reload_debug_text()
+        self._update_status()
+
+    def _reload_debug_text(self) -> None:
+        path = log_file()
+        if not path.is_file():
+            self._debug_box.setPlainText(f"日志尚未写入：{path}")
+            return
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        self._debug_box.setPlainText("\n".join(lines[-40:]))
+
+    def _run_self_check(self) -> None:
+        try:
+            text = self_check()
+        except Exception as exc:
+            _LOG.exception("自检失败")
+            QMessageBox.warning(self, "自检失败", f"{exc}\n\n日志：{log_file()}")
+            return
+        _LOG.info(text)
+        self._reload_debug_text()
+        QMessageBox.information(self, "自检", text)
+
+    def _show_log(self) -> None:
+        QMessageBox.information(self, "日志", f"严重错误和读取、保存记录写在：\n{log_file()}")
+
+    def _about(self) -> None:
+        QMessageBox.information(
+            self, "关于",
+            "这个程序用来在原始 CT 上框选病灶。\n\n"
+            "CT 使用患者目录里的 CT.nii.gz，不是已经配到 PET 上的 CT_on_PET。\n"
+            "PET 使用 PET_SUVbw.nii.gz，打开时按空间位置线性插值到 CT 的尺寸。\n\n"
+            "三个断面上的矩形是同一个三维框。框内取 SUVmax，"
+            "保留 SUV ≥ 41% SUVmax、并且和最大体素相连的区域。\n"
+            "每个病灶一个编号，从 1 递增。所有病灶写在同一个 mask 里。\n\n"
+            "坐标是 CT.nii.gz 的体素编号，从 0 开始，两端都包含。"
+            "毫米坐标是这两个角上体素中心的位置，x 向患者右侧，y 向前，z 向头侧。\n\n"
+            "保存到该患者目录的 mask 文件夹。别人已经打开同一名患者时会提示。",
+        )
+
+    def _restore_settings(self) -> None:
+        path = _settings_path()
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        root = data.get("data_root")
+        if root and Path(root).is_dir() and not list_patients(self.data_root):
+            self.data_root = Path(root)
+
+    def _store_settings(self) -> None:
+        path = _settings_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"data_root": str(self.data_root)}, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            _LOG.warning("无法写入设置 %s", path)
+
+    def closeEvent(self, event) -> None:
+        if not self._resolve_dirty():
+            event.ignore()
+            return
+        if self.study is not None:
+            release_lock(self.study.folder)
+        self._store_settings()
+        event.accept()
+
+
+def _split_name(folder: Path) -> tuple[str, str]:
+    from volume import parse_folder_name
+    return parse_folder_name(folder)
+
+
+def _ct_box(study: StudyVolume, box: Box) -> tuple[int, int, int, int, int, int]:
+    from storage import canonical_box_to_ct
+    return canonical_box_to_ct(study, box)
+
+
+def _settings_path() -> Path:
+    return log_file().parent / "settings.json"

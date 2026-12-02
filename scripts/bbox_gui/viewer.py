@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+# -*- encoding: utf-8 -*-
+"""三个断面。左键拖矩形，滚轮翻层，右键平移。框在三个断面上是同一个。"""
+
+from __future__ import annotations
+
+import numpy as np
+import pyqtgraph as pg
+from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget
+
+from geometry import Box, display_to_voxel, orient_axial, orient_coronal, orient_sagittal, voxel_to_display
+
+_PALETTE = np.array(
+    [
+        [1.00, 0.28, 0.22],
+        [0.20, 0.82, 0.38],
+        [0.28, 0.56, 1.00],
+        [1.00, 0.55, 0.12],
+        [0.72, 0.38, 1.00],
+        [0.10, 0.86, 0.86],
+        [0.95, 0.78, 0.18],
+        [0.95, 0.40, 0.68],
+    ],
+    dtype=np.float32,
+)
+_SELECTED = np.array([1.00, 0.92, 0.20], dtype=np.float32)
+
+
+def _hot(values: np.ndarray, vmin: float, vmax: float) -> np.ndarray:
+    denom = max(vmax - vmin, 1e-6)
+    safe = np.nan_to_num(np.asarray(values, dtype=np.float32), nan=vmin, posinf=vmax, neginf=vmin)
+    n = np.clip((safe - vmin) / denom, 0.0, 1.0)
+    return np.stack(
+        [np.clip(n * 3.0, 0.0, 1.0), np.clip(n * 3.0 - 1.0, 0.0, 1.0), np.clip(n * 3.0 - 2.0, 0.0, 1.0)],
+        axis=-1,
+    )
+
+
+def compose_slice(
+    ct: np.ndarray,
+    pet: np.ndarray,
+    mask: np.ndarray | None,
+    *,
+    mode: str,
+    wl: float,
+    ww: float,
+    suv_min: float,
+    suv_max: float,
+    fusion: float,
+    selected_label: int,
+) -> np.ndarray:
+    lo = wl - max(ww, 1.0) / 2.0
+    hi = wl + max(ww, 1.0) / 2.0
+    ct_safe = np.nan_to_num(np.asarray(ct, dtype=np.float32), nan=lo, posinf=hi, neginf=lo)
+    gray_v = np.clip((ct_safe - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+    gray = np.stack([gray_v, gray_v, gray_v], axis=-1)
+    pet_rgb = _hot(pet, suv_min, suv_max)
+    if mode == "ct":
+        rgb = gray
+    elif mode == "pet":
+        rgb = pet_rgb
+    else:
+        weight = np.clip(pet_rgb.max(axis=-1), 0.0, 1.0) * float(np.clip(fusion, 0.0, 1.0))
+        rgb = gray * (1.0 - weight[..., None]) + pet_rgb * weight[..., None]
+    if mask is not None and np.any(mask):
+        labels = np.unique(mask)
+        for lid in labels:
+            lid = int(lid)
+            if lid <= 0:
+                continue
+            color = _SELECTED if lid == selected_label else _PALETTE[(lid - 1) % len(_PALETTE)]
+            alpha = 0.55 if lid == selected_label else 0.38
+            hit = mask == lid
+            rgb[hit] = rgb[hit] * (1.0 - alpha) + color * alpha
+    return np.clip(rgb, 0.0, 1.0)
+
+
+class NavViewBox(pg.ViewBox):
+    """滚轮留给翻层，右键平移。左键由图像接收，用来拉框。"""
+
+    slice_scroll = Signal(int)
+
+    def __init__(self) -> None:
+        super().__init__(lockAspect=True, invertY=True, enableMenu=False)
+        self.setMouseEnabled(x=True, y=True)
+        self.disableAutoRange()
+        self.wheel_slices = 1
+        self._wheel_acc = 0
+
+    def wheelEvent(self, ev, axis=None) -> None:
+        delta = ev.angleDelta().y()
+        if delta:
+            self._wheel_acc += int(delta)
+            notches = int(self._wheel_acc / 120)
+            self._wheel_acc -= notches * 120
+            if notches:
+                self.slice_scroll.emit(notches * max(int(self.wheel_slices), 1))
+        elif ev.pixelDelta().y():
+            self.slice_scroll.emit((1 if ev.pixelDelta().y() > 0 else -1) * max(int(self.wheel_slices), 1))
+        ev.accept()
+
+    def mouseDragEvent(self, ev, axis=None) -> None:
+        if ev.button() != Qt.MouseButton.RightButton:
+            ev.ignore()
+            return
+        ev.accept()
+        diff = ev.pos() - ev.lastPos()
+        transform = self.childGroup.transform().inverted()[0]
+        moved = transform.map(diff) - transform.map(pg.Point(0, 0))
+        self._resetTarget()
+        self.translateBy(x=moved.x(), y=moved.y())
+
+
+class DrawImage(pg.ImageItem):
+    pressed = Signal(object)
+    dragged = Signal(object, object)
+    finished = Signal(object, object)
+
+    def __init__(self) -> None:
+        super().__init__(axisOrder="row-major")
+        self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
+
+    def mouseClickEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.pressed.emit(ev.pos())
+            ev.accept()
+        else:
+            ev.ignore()
+
+    def mouseDragEvent(self, ev) -> None:
+        if ev.button() != Qt.MouseButton.LeftButton:
+            ev.ignore()
+            return
+        ev.accept()
+        if ev.isStart():
+            self.dragged.emit(ev.buttonDownPos(), ev.pos())
+        elif ev.isFinish():
+            self.finished.emit(ev.buttonDownPos(), ev.pos())
+        else:
+            self.dragged.emit(ev.buttonDownPos(), ev.pos())
+
+
+class PlaneView(QWidget):
+    slice_changed = Signal(str, int)
+    crosshair = Signal(str, int, int, int)
+    box_dragged = Signal(str, tuple, tuple, bool)
+
+    def __init__(self, plane: str, title: str, left_mark: str, right_mark: str) -> None:
+        super().__init__()
+        self.plane = plane
+        self._shape = (1, 1, 1)
+        self._index = (0, 0, 0)
+        self._col_mm = 1.0
+        self._row_mm = 1.0
+        self._drag_start: tuple[int, int, int] | None = None
+        self.graphics = pg.GraphicsLayoutWidget()
+        self.graphics.setBackground("#101010")
+        self.box = NavViewBox()
+        self.graphics.addItem(self.box)
+        self.image = DrawImage()
+        self.box.addItem(self.image)
+        self.hline = pg.InfiniteLine(angle=0, pen=pg.mkPen("#5ec8ff", width=1))
+        self.vline = pg.InfiniteLine(angle=90, pen=pg.mkPen("#5ec8ff", width=1))
+        self.rect = pg.PlotCurveItem(pen=pg.mkPen("#ffd24a", width=2))
+        for item in (self.hline, self.vline, self.rect):
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self.box.addItem(item)
+        self.image.pressed.connect(self._on_press)
+        self.image.dragged.connect(self._on_drag)
+        self.image.finished.connect(self._on_finish)
+        self.box.slice_scroll.connect(self._on_wheel)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0, 0)
+        self.slider.valueChanged.connect(self._on_slider)
+        self.caption = QLabel(title)
+        self.caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.addWidget(self.caption)
+        layout.addWidget(self.graphics, 1)
+        row = QWidget()
+        labels = QHBoxLayout(row)
+        labels.setContentsMargins(8, 0, 8, 0)
+        left = QLabel(left_mark)
+        right = QLabel(right_mark)
+        right.setAlignment(Qt.AlignmentFlag.AlignRight)
+        labels.addWidget(left)
+        labels.addStretch(1)
+        labels.addWidget(right)
+        layout.addWidget(row)
+        layout.addWidget(self.slider)
+
+    def set_wheel_slices(self, count: int) -> None:
+        self.box.wheel_slices = max(int(count), 1)
+
+    def set_image(
+        self,
+        rgb: np.ndarray,
+        shape: tuple[int, int, int],
+        index: tuple[int, int, int],
+        col_mm: float,
+        row_mm: float,
+        maximum: int,
+        title: str,
+    ) -> None:
+        self._shape = shape
+        self._index = index
+        self._col_mm = max(float(col_mm), 1e-3)
+        self._row_mm = max(float(row_mm), 1e-3)
+        self.caption.setText(title)
+        self.image.setImage(np.ascontiguousarray(rgb), autoLevels=False)
+        rows, cols = rgb.shape[:2]
+        self.image.setRect(QRectF(0, 0, cols * self._col_mm, rows * self._row_mm))
+        self.slider.blockSignals(True)
+        self.slider.setRange(0, max(maximum, 0))
+        axis = {"axial": 2, "coronal": 1, "sagittal": 0}[self.plane]
+        self.slider.setValue(int(index[axis]))
+        self.slider.blockSignals(False)
+
+    def show_crosshair(self, i: int, j: int, k: int) -> None:
+        col, row = voxel_to_display(self.plane, i, j, k, self._shape)
+        self.vline.setPos(col * self._col_mm + self._col_mm / 2.0)
+        self.hline.setPos(row * self._row_mm + self._row_mm / 2.0)
+
+    def show_box(self, box: Box | None, i: int, j: int, k: int) -> None:
+        if box is None:
+            self.rect.setData([], [])
+            return
+        region = box.normalized()
+        corners = {
+            "axial": (
+                (region.i0, region.j0, k),
+                (region.i1, region.j0, k),
+                (region.i1, region.j1, k),
+                (region.i0, region.j1, k),
+            ),
+            "coronal": (
+                (region.i0, j, region.k0),
+                (region.i1, j, region.k0),
+                (region.i1, j, region.k1),
+                (region.i0, j, region.k1),
+            ),
+            "sagittal": (
+                (i, region.j0, region.k0),
+                (i, region.j1, region.k0),
+                (i, region.j1, region.k1),
+                (i, region.j0, region.k1),
+            ),
+        }[self.plane]
+        xs, ys = [], []
+        for voxel in list(corners) + [corners[0]]:
+            col, row = voxel_to_display(self.plane, *voxel, self._shape)
+            xs.append(col * self._col_mm + self._col_mm / 2.0)
+            ys.append(row * self._row_mm + self._row_mm / 2.0)
+        inside = region.slice_inside(self.plane, i, j, k)
+        color = "#ffd24a" if inside else "#8d8260"
+        self.rect.setPen(pg.mkPen(color, width=2, style=Qt.PenStyle.SolidLine if inside else Qt.PenStyle.DashLine))
+        self.rect.setData(xs, ys)
+
+    def _pixel(self, pos) -> tuple[float, float]:
+        return float(pos.x()) / self._col_mm, float(pos.y()) / self._row_mm
+
+    def _voxel(self, pos) -> tuple[int, int, int]:
+        col, row = self._pixel(pos)
+        i, j, k = self._index
+        return display_to_voxel(self.plane, col, row, i, j, k, self._shape)
+
+    def _on_press(self, pos) -> None:
+        voxel = self._voxel(pos)
+        self.crosshair.emit(self.plane, *voxel)
+
+    def _on_drag(self, start, pos) -> None:
+        start_voxel = self._voxel(start)
+        end_voxel = self._voxel(pos)
+        if self._drag_start is None:
+            self._drag_start = start_voxel
+        self.box_dragged.emit(self.plane, self._drag_start, end_voxel, False)
+
+    def _on_finish(self, start, pos) -> None:
+        start_voxel = self._drag_start or self._voxel(start)
+        end_voxel = self._voxel(pos)
+        moved = start_voxel != end_voxel
+        self._drag_start = None
+        if moved:
+            self.box_dragged.emit(self.plane, start_voxel, end_voxel, True)
+        else:
+            self.crosshair.emit(self.plane, *end_voxel)
+
+    def _on_wheel(self, step: int) -> None:
+        axis = {"axial": 2, "coronal": 1, "sagittal": 0}[self.plane]
+        current = self._index[axis]
+        self.slice_changed.emit(self.plane, int(np.clip(current + step, 0, self.slider.maximum())))
+
+    def _on_slider(self, value: int) -> None:
+        self.slice_changed.emit(self.plane, int(value))
+
+
+def slice_rgb(volume_ct, volume_pet, volume_mask, plane, i, j, k, **style) -> np.ndarray:
+    if plane == "axial":
+        ct, pet = volume_ct[:, :, k], volume_pet[:, :, k]
+        mask = None if volume_mask is None else volume_mask[:, :, k]
+        orient = orient_axial
+    elif plane == "coronal":
+        ct, pet = volume_ct[:, j, :], volume_pet[:, j, :]
+        mask = None if volume_mask is None else volume_mask[:, j, :]
+        orient = orient_coronal
+    else:
+        ct, pet = volume_ct[i, :, :], volume_pet[i, :, :]
+        mask = None if volume_mask is None else volume_mask[i, :, :]
+        orient = orient_sagittal
+    return compose_slice(orient(ct), orient(pet), None if mask is None else orient(mask), **style)
