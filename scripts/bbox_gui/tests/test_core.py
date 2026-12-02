@@ -221,6 +221,89 @@ class AppTests(unittest.TestCase):
             window.close()
 
 
+    def test_brush_pen_and_polygon_edit_the_selected_lesion(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from geometry import voxel_to_display
+        from logging_setup import setup_logging
+        from main_window import MainWindow
+
+        setup_logging(debug=False)
+        _ = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "p200_20240101"
+            _write_same_grid(folder)
+            window = MainWindow(Path(tmp))
+            self.assertTrue(window.load_patient(folder, sync=True))
+            hot = _two_peaks(window.study.pet)[0]
+            window._ijk = hot
+            window._on_box_drag(
+                "axial", (hot[0] - 3, hot[1] - 3, hot[2]), (hot[0] + 3, hot[1] + 3, hot[2]), True
+            )
+            window._on_box_drag(
+                "coronal", (hot[0] - 3, hot[1], hot[2] - 2), (hot[0] + 3, hot[1], hot[2] + 2), True
+            )
+            window._new_lesion()
+            shape = window.study.ct.shape
+            before = window.study.mask.copy()
+            window.btn_brush.setChecked(True)
+            self.assertEqual(window.editor.tool, "brush")
+            col, row = voxel_to_display("axial", hot[0], min(shape[1] - 1, hot[1] + 6), hot[2], shape)
+            window._on_tool_event("axial", col, row, "click", "left")
+            self.assertGreater(int(np.count_nonzero(window.study.mask == 1)), int(np.count_nonzero(before == 1)))
+            window._undo_edit()
+            self.assertTrue(np.array_equal(window.study.mask, before))
+
+            window.btn_pen.setChecked(True)
+            occupied = np.argwhere(window.study.mask[:, :, hot[2]] == 1)
+            edge_i = int(occupied[:, 0].max())
+            edge_j = int(np.median(occupied[:, 1]))
+            square = [
+                voxel_to_display("axial", edge_i, edge_j, hot[2], shape),
+                voxel_to_display("axial", min(shape[0] - 1, edge_i + 3), edge_j, hot[2], shape),
+                voxel_to_display("axial", min(shape[0] - 1, edge_i + 3), min(shape[1] - 1, edge_j + 3), hot[2], shape),
+                voxel_to_display("axial", edge_i, min(shape[1] - 1, edge_j + 3), hot[2], shape),
+            ]
+            window._on_tool_event("axial", square[0][0], square[0][1], "start", "left")
+            for point in square[1:]:
+                window._on_tool_event("axial", point[0], point[1], "move", "left")
+            window._on_tool_event("axial", square[0][0], square[0][1], "finish", "left")
+            added_count = int(np.count_nonzero(window.study.mask == 1))
+            self.assertGreater(added_count, int(np.count_nonzero(before == 1)))
+            ijk = (hot[0], hot[1], hot[2])
+            window.editor.handle(
+                window.study, window.lesions, 1, ijk, "axial", square[0][0], square[0][1], "start", "left",
+                radius=5, subtract=True, pen_tolerance=3,
+            )
+            for point in square[1:]:
+                window.editor.handle(
+                    window.study, window.lesions, 1, ijk, "axial", point[0], point[1], "move", "left",
+                    radius=5, subtract=True, pen_tolerance=3,
+                )
+            result = window.editor.handle(
+                window.study, window.lesions, 1, ijk, "axial", square[0][0], square[0][1], "finish", "left",
+                radius=5, subtract=True, pen_tolerance=3,
+            )
+            window._apply_edit(result)
+            self.assertLess(int(np.count_nonzero(window.study.mask == 1)), added_count)
+            window._undo_edit()
+
+            window._ijk = hot
+            window.btn_poly.setChecked(True)
+            self.assertTrue(window.editor.poly_paths)
+            self.assertEqual(window._style()["hide_label"], 1)
+            anchor = window.editor.poly_paths[0][0]
+            painted = window.study.mask.copy()
+            window._on_tool_event("axial", float(anchor[0]), float(anchor[1]), "start", "left")
+            window._on_tool_event("axial", float(anchor[0] + 4), float(anchor[1] + 3), "move", "left")
+            window._on_tool_event("axial", float(anchor[0] + 4), float(anchor[1] + 3), "finish", "left")
+            self.assertFalse(np.array_equal(window.study.mask, painted))
+            window._undo_edit()
+            self.assertTrue(np.array_equal(window.study.mask, painted))
+            self.assertTrue(window._save())
+            window.close()
+
+
 def _write_same_grid(folder: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     shape = (24, 24, 10)

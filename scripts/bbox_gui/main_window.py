@@ -11,6 +11,7 @@ import numpy as np
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QDoubleSpinBox,
     QFileDialog,
@@ -36,6 +37,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from edit_tools import SliceEditor
 from geometry import Box, map_index
 from logging_setup import get_logger, log_file
 from segment import FRACTION, segment_suv41, self_check
@@ -109,6 +111,8 @@ class MainWindow(QMainWindow):
         self._worker: _LoadWorker | None = None
         self._progress: QProgressDialog | None = None
         self._mode = "fusion"
+        self.editor = SliceEditor()
+        self._last_plane = "axial"
         self._build_ui()
         self._build_menu()
         self._restore_settings()
@@ -138,6 +142,8 @@ class MainWindow(QMainWindow):
             view.slice_changed.connect(self._on_slice)
             view.crosshair.connect(self._on_crosshair)
             view.box_dragged.connect(self._on_box_drag)
+            view.tool_event.connect(self._on_tool_event)
+            view.undo_requested.connect(self._undo_edit)
         center = QWidget()
         center_l = QHBoxLayout(center)
         center_l.setContentsMargins(0, 0, 0, 0)
@@ -157,6 +163,7 @@ class MainWindow(QMainWindow):
         right_l.addWidget(self._display_box())
         right_l.addWidget(self._window_box())
         right_l.addWidget(self._action_box())
+        right_l.addWidget(self._edit_box())
         right_l.addWidget(self._lesion_box(), 1)
 
         split = QSplitter()
@@ -264,6 +271,39 @@ class MainWindow(QMainWindow):
         for button in (self.btn_new, self.btn_update, self.btn_delete, self.btn_clear, self.btn_save):
             layout.addWidget(button)
         return box
+
+    def _edit_box(self) -> QGroupBox:
+        box = QGroupBox("手工调整当前病灶")
+        layout = QVBoxLayout(box)
+        self.tool_hint = QLabel("不选工具时，左键用来拉框。选中表格里的病灶后，才能用下面三种工具改这一层的 mask。")
+        self.tool_hint.setWordWrap(True)
+        layout.addWidget(self.tool_hint)
+        radius = QHBoxLayout()
+        radius.addWidget(QLabel("笔刷半径"))
+        self.spin_brush = QSpinBox()
+        self.spin_brush.setRange(3, 15)
+        self.spin_brush.setValue(5)
+        radius.addWidget(self.spin_brush)
+        layout.addLayout(radius)
+        self.btn_brush = self._tool_button("笔刷", self._on_brush)
+        self.btn_pen = self._tool_button("画笔", self._on_pen)
+        self.btn_poly = self._tool_button("多边形", self._on_polygon)
+        self.btn_undo = QPushButton("撤销上一步")
+        self.btn_undo.clicked.connect(self._undo_edit)
+        for button in (self.btn_brush, self.btn_pen, self.btn_poly, self.btn_undo):
+            layout.addWidget(button)
+        return box
+
+    def _tool_button(self, text: str, slot) -> QPushButton:
+        button = QPushButton(text)
+        button.setCheckable(True)
+        button.toggled.connect(slot)
+        return button
+
+    def _checked_tool_style(self, on: bool) -> str:
+        if not on:
+            return ""
+        return "QPushButton { border: 2px solid #7dff6a; background: #102416; }"
 
     def _lesion_box(self) -> QGroupBox:
         box = QGroupBox("病灶")
@@ -413,6 +453,8 @@ class MainWindow(QMainWindow):
         self._selected = lesions[0].lesion_id if lesions else None
         self._dirty = False
         self._gesture_reset = None
+        self.editor.reset()
+        self._release_edit_buttons()
         self._ijk = tuple(int(n // 2) for n in study.ct.shape)
         if self._box is not None:
             region = self._box.normalized()
@@ -459,6 +501,7 @@ class MainWindow(QMainWindow):
             "fusion": float(self.fusion.value()) / 100.0,
             "selected_label": int(self._selected or 0),
             "outline": self.btn_outline.isChecked(),
+            "hide_label": self._hidden_label(),
         }
 
     def _refresh(self) -> None:
@@ -483,9 +526,12 @@ class MainWindow(QMainWindow):
             view.show_crosshair(i, j, k)
             view.show_box(self._box, i, j, k)
             if self.btn_outline.isChecked():
-                view.show_marks(slice_marks(study.mask, plane, i, j, k, int(self._selected or 0)))
+                view.show_marks(slice_marks(
+                    study.mask, plane, i, j, k, int(self._selected or 0),
+                ))
             else:
                 view.show_marks([])
+            self._show_edit_overlay(view, plane)
         self._fit_needed = False
         self._update_box_info()
         self._update_status()
@@ -526,6 +572,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(text)
 
     def _on_slice(self, plane: str, index: int) -> None:
+        self._last_plane = plane
         i, j, k = self._ijk
         if plane == "axial":
             k = index
@@ -534,10 +581,12 @@ class MainWindow(QMainWindow):
         else:
             i = index
         self._ijk = (i, j, k)
+        self._drop_edit_if_slice_moved()
         self._refresh()
 
     def _on_crosshair(self, _plane: str, i: int, j: int, k: int) -> None:
         self._ijk = (i, j, k)
+        self._drop_edit_if_slice_moved()
         self._refresh()
 
     def _on_box_drag(self, plane: str, start: tuple, end: tuple, finished: bool) -> None:
@@ -548,6 +597,131 @@ class MainWindow(QMainWindow):
         if finished:
             self._gesture_reset = None
             _LOG.debug("框 %s %s -> %s", plane, start, self._box)
+        self._refresh()
+
+    def _hidden_label(self) -> int:
+        if self.editor.tool == "polygon" and self.editor.poly_paths:
+            return int(self.editor.poly_label)
+        return 0
+
+    def _show_edit_overlay(self, view, plane: str) -> None:
+        if self.editor.tool == "pen" and self.editor.pen_plane == plane and self.editor.pen_points:
+            view.show_pen(self.editor.pen_points)
+        else:
+            view.show_pen([])
+        if self.editor.tool == "polygon" and self.editor.poly_plane == plane and self.editor.poly_paths:
+            view.show_polygon(self.editor.poly_paths)
+        else:
+            view.show_polygon([])
+
+    def _on_brush(self, on: bool) -> None:
+        self._choose_tool("brush", on)
+
+    def _on_pen(self, on: bool) -> None:
+        self._choose_tool("pen", on)
+
+    def _on_polygon(self, on: bool) -> None:
+        self._choose_tool("polygon", on)
+
+    def _choose_tool(self, tool: str, on: bool) -> None:
+        buttons = {"brush": self.btn_brush, "pen": self.btn_pen, "polygon": self.btn_poly}
+        if on and (self.study is None or not self._selected):
+            buttons[tool].blockSignals(True)
+            buttons[tool].setChecked(False)
+            buttons[tool].blockSignals(False)
+            self.statusBar().showMessage("请先在表格中选中要修改的病灶")
+            return
+        if on:
+            for name, button in buttons.items():
+                if name != tool and button.isChecked():
+                    button.blockSignals(True)
+                    button.setChecked(False)
+                    button.blockSignals(False)
+            self.editor.tool = tool
+            self.editor.clear_pen()
+            if tool != "polygon":
+                self.editor.clear_polygon()
+            if tool == "polygon" and not self.editor.load_polygon(
+                self.study, self._active_plane(), self._ijk, int(self._selected or 0)
+            ):
+                self.editor.tool = "box"
+                buttons[tool].blockSignals(True)
+                buttons[tool].setChecked(False)
+                buttons[tool].blockSignals(False)
+                self.statusBar().showMessage("当前层没有这个病灶，不能转成多边形")
+        elif self.editor.tool == tool:
+            self.editor.tool = "box"
+            self.editor.clear_pen()
+            self.editor.clear_polygon()
+        for button in buttons.values():
+            button.setStyleSheet(self._checked_tool_style(button.isChecked()))
+        for view in self.views:
+            view.set_edit_tool(self.editor.tool)
+        self._update_tool_hint()
+        self._refresh()
+
+    def _active_plane(self) -> str:
+        return self._last_plane
+
+    def _update_tool_hint(self) -> None:
+        hints = {
+            "box": "不选工具时，左键用来拉框。选中表格里的病灶后，才能用下面三种工具改这一层的 mask。",
+            "brush": "笔刷：左键涂当前病灶，右键擦除。只改当前这一层。",
+            "pen": "画笔：拖动松开后封闭并加入当前病灶。连续单击须点中绿色空心方块。按住 Shift 去掉这块。右键撤销。",
+            "polygon": "多边形：拖拽空心方块修改当前层边界，内部不铺颜色。右键撤销。换层后退出。",
+        }
+        self.tool_hint.setText(hints.get(self.editor.tool, hints["box"]))
+
+    def _drop_edit_if_slice_moved(self) -> None:
+        if self.editor.pen_points and not self.editor.same_pen_slice(self._ijk):
+            self.editor.clear_pen()
+        if self.editor.poly_paths and not self.editor.same_poly_slice(self._ijk):
+            self.editor.clear_polygon()
+            if self.btn_poly.isChecked():
+                self.btn_poly.blockSignals(True)
+                self.btn_poly.setChecked(False)
+                self.btn_poly.blockSignals(False)
+                self.editor.tool = "box"
+                self.btn_poly.setStyleSheet("")
+                for view in self.views:
+                    view.set_edit_tool("box")
+                self._update_tool_hint()
+
+    def _on_tool_event(self, plane: str, col: float, row: float, phase: str, button: str) -> None:
+        if self.study is None or self.editor.tool == "box":
+            return
+        shift = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        host = {"axial": self.axial, "coronal": self.coronal, "sagittal": self.sagittal}[plane]
+        result = self.editor.handle(
+            self.study, self.lesions, self._selected, self._ijk, plane, col, row, phase, button,
+            radius=int(self.spin_brush.value()), subtract=shift, pen_tolerance=host.pen_tolerance(),
+        )
+        self._apply_edit(result)
+
+    def _undo_edit(self) -> None:
+        if self.study is None:
+            return
+        result = self.editor.undo(self.study, self.lesions, self._selected)
+        if self.editor.tool == "polygon" and not self.editor.load_polygon(
+            self.study, self.editor.poly_plane or self._active_plane(), self._ijk, int(result.selected or 0)
+        ):
+            self.btn_poly.blockSignals(True)
+            self.btn_poly.setChecked(False)
+            self.btn_poly.blockSignals(False)
+            self.editor.tool = "box"
+            for view in self.views:
+                view.set_edit_tool("box")
+            self._update_tool_hint()
+        self._apply_edit(result)
+
+    def _apply_edit(self, result) -> None:
+        self.lesions = result.lesions
+        self._selected = result.selected
+        if result.dirty:
+            self._dirty = True
+        if result.message:
+            self.statusBar().showMessage(result.message)
+        self._fill_table()
         self._refresh()
 
     def _clear_box(self) -> None:
@@ -669,6 +843,18 @@ class MainWindow(QMainWindow):
             int((region.k0 + region.k1) / 2),
         )
         self._refresh()
+
+    def _release_edit_buttons(self) -> None:
+        if not hasattr(self, "btn_brush"):
+            return
+        for button in (self.btn_brush, self.btn_pen, self.btn_poly):
+            button.blockSignals(True)
+            button.setChecked(False)
+            button.blockSignals(False)
+            button.setStyleSheet("")
+        for view in self.views:
+            view.set_edit_tool("box")
+        self._update_tool_hint()
 
     def _on_outline(self, on: bool) -> None:
         if on and not self.lesions:

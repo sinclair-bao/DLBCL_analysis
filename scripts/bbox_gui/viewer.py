@@ -52,6 +52,7 @@ def compose_slice(
     fusion: float,
     selected_label: int,
     outline: bool = False,
+    hide_label: int = 0,
 ) -> np.ndarray:
     lo = wl - max(ww, 1.0) / 2.0
     hi = wl + max(ww, 1.0) / 2.0
@@ -70,7 +71,7 @@ def compose_slice(
         labels = np.unique(mask)
         for lid in labels:
             lid = int(lid)
-            if lid <= 0:
+            if lid <= 0 or lid == int(hide_label):
                 continue
             color = _SELECTED if lid == selected_label else _PALETTE[(lid - 1) % len(_PALETTE)]
             hit = mask == lid
@@ -116,9 +117,10 @@ def slice_marks(
 
 
 class NavViewBox(pg.ViewBox):
-    """滚轮留给翻层，右键平移。左键由图像接收，用来拉框。"""
+    """滚轮留给翻层。拉框时右键平移；笔刷时右键留给擦除，其它工具右键撤销。"""
 
     slice_scroll = Signal(int)
+    undo_clicked = Signal()
 
     def __init__(self) -> None:
         super().__init__(lockAspect=True, invertY=True, enableMenu=False)
@@ -126,6 +128,7 @@ class NavViewBox(pg.ViewBox):
         self.disableAutoRange()
         self.wheel_slices = 1
         self._wheel_acc = 0
+        self.edit_tool = "box"
 
     def wheelEvent(self, ev, axis=None) -> None:
         delta = ev.angleDelta().y()
@@ -138,6 +141,13 @@ class NavViewBox(pg.ViewBox):
         elif ev.pixelDelta().y():
             self.slice_scroll.emit((1 if ev.pixelDelta().y() > 0 else -1) * max(int(self.wheel_slices), 1))
         ev.accept()
+
+    def mouseClickEvent(self, ev) -> None:
+        if ev.button() == Qt.MouseButton.RightButton and self.edit_tool != "brush":
+            self.undo_clicked.emit()
+            ev.accept()
+            return
+        ev.ignore()
 
     def mouseDragEvent(self, ev, axis=None) -> None:
         if ev.button() != Qt.MouseButton.RightButton:
@@ -152,38 +162,44 @@ class NavViewBox(pg.ViewBox):
 
 
 class DrawImage(pg.ImageItem):
-    pressed = Signal(object)
-    dragged = Signal(object, object)
-    finished = Signal(object, object)
+    pressed = Signal(object, str)
+    dragged = Signal(object, object, str)
+    finished = Signal(object, object, str)
 
     def __init__(self) -> None:
         super().__init__(axisOrder="row-major")
         self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
 
+    def _which(self, ev) -> str:
+        return "right" if ev.button() == Qt.MouseButton.RightButton else "left"
+
     def mouseClickEvent(self, ev) -> None:
-        if ev.button() == Qt.MouseButton.LeftButton:
-            self.pressed.emit(ev.pos())
+        if ev.button() in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
+            self.pressed.emit(ev.pos(), self._which(ev))
             ev.accept()
         else:
             ev.ignore()
 
     def mouseDragEvent(self, ev) -> None:
-        if ev.button() != Qt.MouseButton.LeftButton:
+        if ev.button() not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             ev.ignore()
             return
         ev.accept()
+        which = self._which(ev)
         if ev.isStart():
-            self.dragged.emit(ev.buttonDownPos(), ev.pos())
+            self.dragged.emit(ev.buttonDownPos(), ev.pos(), which)
         elif ev.isFinish():
-            self.finished.emit(ev.buttonDownPos(), ev.pos())
+            self.finished.emit(ev.buttonDownPos(), ev.pos(), which)
         else:
-            self.dragged.emit(ev.buttonDownPos(), ev.pos())
+            self.dragged.emit(ev.buttonDownPos(), ev.pos(), which)
 
 
 class PlaneView(QWidget):
     slice_changed = Signal(str, int)
     crosshair = Signal(str, int, int, int)
     box_dragged = Signal(str, tuple, tuple, bool)
+    tool_event = Signal(str, float, float, str, str)
+    undo_requested = Signal()
 
     def __init__(self, plane: str, title: str, left_mark: str, right_mark: str) -> None:
         super().__init__()
@@ -193,6 +209,7 @@ class PlaneView(QWidget):
         self._col_mm = 1.0
         self._row_mm = 1.0
         self._drag_start: tuple[int, int, int] | None = None
+        self._edit_tool = "box"
         self.graphics = pg.GraphicsLayoutWidget()
         self.graphics.setBackground("#101010")
         self.box = NavViewBox()
@@ -202,10 +219,18 @@ class PlaneView(QWidget):
         self.hline = pg.InfiniteLine(angle=0, pen=pg.mkPen("#5ec8ff", width=1))
         self.vline = pg.InfiniteLine(angle=90, pen=pg.mkPen("#5ec8ff", width=1))
         self.rect = pg.PlotCurveItem(pen=pg.mkPen("#ffd24a", width=2))
+        self.pen_line = pg.PlotCurveItem(pen=pg.mkPen("#7dff6a", width=1))
+        self.pen_marks = pg.ScatterPlotItem(pxMode=True)
+        self.poly_line = pg.PlotCurveItem(pen=pg.mkPen("#ffe14a", width=1))
+        self.poly_anchors = pg.ScatterPlotItem(
+            pxMode=True, size=4, symbol="s",
+            pen=pg.mkPen("#ffe14a", width=1), brush=pg.mkBrush(0, 0, 0, 0),
+        )
         self._marks: list[pg.TextItem] = []
-        for item in (self.hline, self.vline, self.rect):
+        for item in (self.hline, self.vline, self.rect, self.pen_line, self.pen_marks, self.poly_line, self.poly_anchors):
             item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             self.box.addItem(item)
+        self.box.undo_clicked.connect(self.undo_requested.emit)
         self.image.pressed.connect(self._on_press)
         self.image.dragged.connect(self._on_drag)
         self.image.finished.connect(self._on_finish)
@@ -230,6 +255,65 @@ class PlaneView(QWidget):
         labels.addWidget(right)
         layout.addWidget(row)
         layout.addWidget(self.slider)
+
+    def set_edit_tool(self, tool: str) -> None:
+        self._edit_tool = tool
+        self.box.edit_tool = tool
+        buttons = Qt.MouseButton.LeftButton
+        if tool == "brush":
+            buttons |= Qt.MouseButton.RightButton
+        self.image.setAcceptedMouseButtons(buttons)
+
+    def pen_tolerance(self) -> float:
+        try:
+            px, py = self.box.viewPixelSize()
+            tol = max(5.0 * float(px), 5.0 * float(py)) / self._col_mm
+        except Exception:
+            tol = 2.5
+        return float(np.clip(tol, 1.5, 4.0))
+
+    def show_pen(self, points: list[tuple[float, float]]) -> None:
+        if len(points) < 1:
+            self.pen_line.setData([], [])
+            self.pen_marks.setData([], [])
+            return
+        xs = [p[0] * self._col_mm + self._col_mm / 2.0 for p in points]
+        ys = [p[1] * self._row_mm + self._row_mm / 2.0 for p in points]
+        self.pen_line.setData(xs, ys)
+        mark_x = [xs[0]]
+        mark_y = [ys[0]]
+        pens = [pg.mkPen("#7dff6a", width=1)]
+        if len(points) > 1 and float(np.hypot(points[-1][0] - points[0][0], points[-1][1] - points[0][1])) > 0.5:
+            mark_x.append(xs[-1])
+            mark_y.append(ys[-1])
+            pens.append(pg.mkPen("#ffb020", width=1))
+        self.pen_marks.setData(
+            x=mark_x, y=mark_y, symbol="s", size=8,
+            pen=pens, brush=pg.mkBrush(0, 0, 0, 0),
+        )
+
+    def show_polygon(self, paths: list[np.ndarray]) -> None:
+        xs: list[float] = []
+        ys: list[float] = []
+        ax: list[float] = []
+        ay: list[float] = []
+        for path in paths:
+            pts = np.asarray(path, dtype=np.float64)
+            if len(pts) == 0:
+                continue
+            cols = pts[:, 0] * self._col_mm + self._col_mm / 2.0
+            rows = pts[:, 1] * self._row_mm + self._row_mm / 2.0
+            xs.extend(cols.tolist())
+            ys.extend(rows.tolist())
+            if len(pts) >= 2:
+                xs.append(float(cols[0]))
+                ys.append(float(rows[0]))
+            xs.append(np.nan)
+            ys.append(np.nan)
+            ax.extend(cols.tolist())
+            ay.extend(rows.tolist())
+        self.poly_line.setData(xs, ys)
+        self.poly_anchors.setData(ax, ay)
 
     def set_wheel_slices(self, count: int) -> None:
         self.box.wheel_slices = max(int(count), 1)
@@ -322,18 +406,41 @@ class PlaneView(QWidget):
         i, j, k = self._index
         return display_to_voxel(self.plane, col, row, i, j, k, self._shape)
 
-    def _on_press(self, pos) -> None:
+    def _emit_tool(self, pos, phase: str, button: str) -> None:
+        col, row = self._pixel(pos)
+        self.tool_event.emit(self.plane, col, row, phase, button)
+
+    def _on_press(self, pos, button: str = "left") -> None:
+        if self._edit_tool != "box":
+            self._emit_tool(pos, "click", button)
+            return
+        if button != "left":
+            return
         voxel = self._voxel(pos)
         self.crosshair.emit(self.plane, *voxel)
 
-    def _on_drag(self, start, pos) -> None:
+    def _on_drag(self, start, pos, button: str = "left") -> None:
+        if self._edit_tool != "box":
+            phase = "start" if self._drag_start is None else "move"
+            self._drag_start = self._voxel(start)
+            self._emit_tool(pos, phase, button)
+            return
+        if button != "left":
+            return
         start_voxel = self._voxel(start)
         end_voxel = self._voxel(pos)
         if self._drag_start is None:
             self._drag_start = start_voxel
         self.box_dragged.emit(self.plane, self._drag_start, end_voxel, False)
 
-    def _on_finish(self, start, pos) -> None:
+    def _on_finish(self, start, pos, button: str = "left") -> None:
+        if self._edit_tool != "box":
+            self._drag_start = None
+            self._emit_tool(pos, "finish", button)
+            return
+        if button != "left":
+            self._drag_start = None
+            return
         start_voxel = self._drag_start or self._voxel(start)
         end_voxel = self._voxel(pos)
         moved = start_voxel != end_voxel
