@@ -153,6 +153,102 @@ class AppTests(unittest.TestCase):
             again.close()
 
 
+    def test_box_can_be_corrected_and_outlines_are_numbered(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from logging_setup import setup_logging
+        from main_window import MainWindow
+        from viewer import compose_slice
+
+        setup_logging(debug=False)
+        _ = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "p100_20240101"
+            _write_same_grid(folder)
+            window = MainWindow(Path(tmp))
+            self.assertTrue(window.load_patient(folder, sync=True))
+            peaks = _two_peaks(window.study.pet)
+            self.assertNotEqual(peaks[0][0], peaks[1][0])
+            self.assertEqual(peaks[0][1], peaks[1][1])
+            for hot in peaks:
+                window._clear_box()
+                window._ijk = hot
+                window._on_box_drag(
+                    "axial", (hot[0] - 3, hot[1] - 3, hot[2]), (hot[0] + 3, hot[1] + 3, hot[2]), True
+                )
+                window._on_box_drag(
+                    "coronal", (hot[0] - 3, hot[1], hot[2] - 2), (hot[0] + 3, hot[1], hot[2] + 2), True
+                )
+                window._new_lesion()
+            self.assertEqual([item.lesion_id for item in window.lesions], [1, 2])
+
+            window._ijk = peaks[0]
+            window.btn_outline.setChecked(True)
+            self.assertEqual(_mark_text(window.axial), ["1", "2"])
+            self.assertEqual(_mark_text(window.coronal), ["1", "2"])
+            self.assertEqual(_mark_text(window.sagittal), ["1"])
+            window._ijk = peaks[1]
+            window._refresh()
+            self.assertEqual(_mark_text(window.sagittal), ["2"])
+            window.btn_outline.setChecked(False)
+            self.assertEqual(_mark_text(window.axial), [])
+
+            square = np.zeros((9, 9), np.uint16)
+            square[2:7, 2:7] = 1
+            blank = np.zeros((9, 9), np.float32)
+            rgb = compose_slice(
+                blank, blank, square, mode="ct", wl=40, ww=400,
+                suv_min=0, suv_max=10, fusion=0.4, selected_label=0, outline=True,
+            )
+            self.assertGreater(rgb[2, 4, 0], 0.9)
+            self.assertLess(rgb[4, 4, 0], 0.5)
+
+            kept = (window.study.mask == 2).copy()
+            before = int(np.count_nonzero(window.study.mask == 1))
+            window.table.selectRow(0)
+            k_range = (window._box.k0, window._box.k1)
+            center = window._ijk
+            window._on_box_drag(
+                "axial", (center[0] - 1, center[1] - 1, center[2]), (center[0] + 1, center[1] + 1, center[2]), True
+            )
+            self.assertEqual((window._box.k0, window._box.k1), k_range)
+            window._update_lesion()
+            self.assertEqual([item.lesion_id for item in window.lesions], [1, 2])
+            self.assertTrue(np.array_equal(window.study.mask == 2, kept))
+            self.assertLess(int(np.count_nonzero(window.study.mask == 1)), before)
+            self.assertEqual(window.lesions[0].lesion_id, 1)
+            self.assertTrue(window._save())
+            window.close()
+
+
+def _write_same_grid(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    shape = (24, 24, 10)
+    ct = np.zeros(shape, np.float32)
+    pet = np.zeros(shape, np.float32)
+    pet[4:11, 6:13, 3:8] = 10
+    pet[7, 9, 5] = 20
+    pet[14:21, 6:13, 3:8] = 10
+    pet[17, 9, 5] = 20
+    affine = _affine()
+    nib.save(nib.Nifti1Image(ct, affine), str(folder / "CT.nii.gz"))
+    nib.save(nib.Nifti1Image(pet, affine), str(folder / "PET_SUVbw.nii.gz"))
+
+
+def _two_peaks(pet: np.ndarray) -> list[tuple[int, int, int]]:
+    work = np.array(pet, copy=True)
+    peaks = []
+    for _ in range(2):
+        hot = tuple(int(v) for v in np.unravel_index(int(np.argmax(work)), work.shape))
+        peaks.append(hot)
+        work[max(0, hot[0] - 4):hot[0] + 5, max(0, hot[1] - 4):hot[1] + 5, :] = 0
+    return sorted(peaks)
+
+
+def _mark_text(view) -> list[str]:
+    return sorted(item.toPlainText() for item in view._marks)
+
+
 class RealDataTests(unittest.TestCase):
     def test_finetune_example_grid(self) -> None:
         folder = Path("/home/sun/Documents/DLBCL/data/image_for_finetune/00123461_20240625")

@@ -7,7 +7,9 @@ from __future__ import annotations
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QSlider, QVBoxLayout, QWidget
+from scipy import ndimage
 
 from geometry import Box, display_to_voxel, orient_axial, orient_coronal, orient_sagittal, voxel_to_display
 
@@ -49,6 +51,7 @@ def compose_slice(
     suv_max: float,
     fusion: float,
     selected_label: int,
+    outline: bool = False,
 ) -> np.ndarray:
     lo = wl - max(ww, 1.0) / 2.0
     hi = wl + max(ww, 1.0) / 2.0
@@ -70,10 +73,46 @@ def compose_slice(
             if lid <= 0:
                 continue
             color = _SELECTED if lid == selected_label else _PALETTE[(lid - 1) % len(_PALETTE)]
-            alpha = 0.55 if lid == selected_label else 0.38
             hit = mask == lid
-            rgb[hit] = rgb[hit] * (1.0 - alpha) + color * alpha
+            if outline:
+                eroded = ndimage.binary_erosion(hit)
+                edge = hit & ~eroded
+                if not np.any(edge):
+                    edge = hit
+                rgb[ndimage.binary_dilation(edge)] = color
+            else:
+                alpha = 0.55 if lid == selected_label else 0.38
+                rgb[hit] = rgb[hit] * (1.0 - alpha) + color * alpha
     return np.clip(rgb, 0.0, 1.0)
+
+
+def slice_marks(
+    mask: np.ndarray | None,
+    plane: str,
+    i: int,
+    j: int,
+    k: int,
+    selected_label: int = 0,
+) -> list[tuple[str, float, float, str]]:
+    """当前层每个病灶的编号，放在该层病灶的中心。"""
+    if mask is None:
+        return []
+    if plane == "axial":
+        sl, orient = mask[:, :, k], orient_axial
+    elif plane == "coronal":
+        sl, orient = mask[:, j, :], orient_coronal
+    else:
+        sl, orient = mask[i, :, :], orient_sagittal
+    shown = orient(sl)
+    marks: list[tuple[str, float, float, str]] = []
+    for lid in [int(v) for v in np.unique(shown) if int(v) > 0]:
+        rows, cols = np.nonzero(shown == lid)
+        if rows.size == 0:
+            continue
+        color = _SELECTED if lid == selected_label else _PALETTE[(lid - 1) % len(_PALETTE)]
+        hex_color = "#{:02x}{:02x}{:02x}".format(*(int(channel * 255) for channel in color))
+        marks.append((str(lid), float(cols.mean()), float(rows.mean()), hex_color))
+    return marks
 
 
 class NavViewBox(pg.ViewBox):
@@ -163,6 +202,7 @@ class PlaneView(QWidget):
         self.hline = pg.InfiniteLine(angle=0, pen=pg.mkPen("#5ec8ff", width=1))
         self.vline = pg.InfiniteLine(angle=90, pen=pg.mkPen("#5ec8ff", width=1))
         self.rect = pg.PlotCurveItem(pen=pg.mkPen("#ffd24a", width=2))
+        self._marks: list[pg.TextItem] = []
         for item in (self.hline, self.vline, self.rect):
             item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             self.box.addItem(item)
@@ -257,6 +297,22 @@ class PlaneView(QWidget):
         color = "#ffd24a" if inside else "#8d8260"
         self.rect.setPen(pg.mkPen(color, width=2, style=Qt.PenStyle.SolidLine if inside else Qt.PenStyle.DashLine))
         self.rect.setData(xs, ys)
+
+    def show_marks(self, marks: list[tuple[str, float, float, str]]) -> None:
+        for item in self._marks:
+            self.box.removeItem(item)
+        self._marks = []
+        font = QFont()
+        font.setPixelSize(16)
+        font.setBold(True)
+        for text, col, row, color in marks:
+            item = pg.TextItem(text, color=color, anchor=(0.5, 0.5))
+            item.setFont(font)
+            item.setPos(col * self._col_mm + self._col_mm / 2.0, row * self._row_mm + self._row_mm / 2.0)
+            item.setZValue(40)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self.box.addItem(item)
+            self._marks.append(item)
 
     def _pixel(self, pos) -> tuple[float, float]:
         return float(pos.x()) / self._col_mm, float(pos.y()) / self._row_mm

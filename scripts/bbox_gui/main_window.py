@@ -49,7 +49,7 @@ from storage import (
     save_annotations,
     write_lock,
 )
-from viewer import PlaneView, slice_rgb
+from viewer import PlaneView, slice_marks, slice_rgb
 from volume import StudyVolume, load_study
 
 _LOG = get_logger("bbox_gui.ui")
@@ -146,7 +146,8 @@ class MainWindow(QMainWindow):
 
         self._hint = QLabel(
             "左键拖动拉框。换到另外两个断面继续拖，改的是同一个框的第三个方向。"
-            "拉好后点「新建病灶」。编号从 1 递增，删除不改其他编号。最后点「保存」。"
+            "画偏了先在表格中点该编号，再拖框，然后点「用当前框更新选中病灶」。"
+            "全部画完后点「显示全部病灶边缘」，三个断面会标出 41% 边缘和编号。"
         )
         self._hint.setWordWrap(True)
 
@@ -267,6 +268,11 @@ class MainWindow(QMainWindow):
     def _lesion_box(self) -> QGroupBox:
         box = QGroupBox("病灶")
         layout = QVBoxLayout(box)
+        self.btn_outline = QPushButton("显示全部病灶边缘")
+        self.btn_outline.setCheckable(True)
+        self.btn_outline.setToolTip("在轴位、冠状位和矢状位画出每个病灶的 41% SUVmax 边缘，并标上编号。再按一次关闭。")
+        self.btn_outline.toggled.connect(self._on_outline)
+        layout.addWidget(self.btn_outline)
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["编号", "CT 的 k", "SUVmax", "体素"])
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -452,6 +458,7 @@ class MainWindow(QMainWindow):
             "suv_max": max(float(self.suv_max.value()), float(self.suv_min.value()) + 0.1),
             "fusion": float(self.fusion.value()) / 100.0,
             "selected_label": int(self._selected or 0),
+            "outline": self.btn_outline.isChecked(),
         }
 
     def _refresh(self) -> None:
@@ -475,6 +482,10 @@ class MainWindow(QMainWindow):
                 view.fit_range = view.box.viewRange()
             view.show_crosshair(i, j, k)
             view.show_box(self._box, i, j, k)
+            if self.btn_outline.isChecked():
+                view.show_marks(slice_marks(study.mask, plane, i, j, k, int(self._selected or 0)))
+            else:
+                view.show_marks([])
         self._fit_needed = False
         self._update_box_info()
         self._update_status()
@@ -656,6 +667,18 @@ class MainWindow(QMainWindow):
             int((region.i0 + region.i1) / 2),
             int((region.j0 + region.j1) / 2),
             int((region.k0 + region.k1) / 2),
+        )
+        self._refresh()
+
+    def _on_outline(self, on: bool) -> None:
+        if on and not self.lesions:
+            self.btn_outline.blockSignals(True)
+            self.btn_outline.setChecked(False)
+            self.btn_outline.blockSignals(False)
+            self.statusBar().showMessage("还没有病灶，无法显示边缘")
+            return
+        self.btn_outline.setStyleSheet(
+            "QPushButton { border: 2px solid #7dff6a; background: #102416; }" if on else ""
         )
         self._refresh()
 
