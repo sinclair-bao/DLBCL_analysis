@@ -116,6 +116,29 @@ def slice_marks(
     return marks
 
 
+def _square_loops(xs, ys, half: float) -> tuple[list[float], list[float]]:
+    """用折线画空心方块，避免 ScatterPlotItem 在像素模式下把视图矩形画崩。"""
+    out_x: list[float] = []
+    out_y: list[float] = []
+    for x, y in zip(xs, ys):
+        x = float(x)
+        y = float(y)
+        out_x.extend((x - half, x + half, x + half, x - half, x - half, np.nan))
+        out_y.extend((y - half, y - half, y + half, y + half, y - half, np.nan))
+    return out_x, out_y
+
+
+def _wheel_delta(ev) -> int:
+    """滚轮一步的纵向分量。场景事件用 delta()，普通窗口事件用 angleDelta()。"""
+    angle = getattr(ev, "angleDelta", None)
+    if callable(angle):
+        return int(angle().y())
+    delta = getattr(ev, "delta", None)
+    if callable(delta):
+        return int(delta())
+    return 0
+
+
 class NavViewBox(pg.ViewBox):
     """滚轮留给翻层。拉框时右键平移；笔刷时右键留给擦除，其它工具右键撤销。"""
 
@@ -131,15 +154,14 @@ class NavViewBox(pg.ViewBox):
         self.edit_tool = "box"
 
     def wheelEvent(self, ev, axis=None) -> None:
-        delta = ev.angleDelta().y()
+        # 这里收到的是 QGraphicsSceneWheelEvent，只有 delta()，没有 angleDelta()。
+        delta = _wheel_delta(ev)
         if delta:
             self._wheel_acc += int(delta)
             notches = int(self._wheel_acc / 120)
             self._wheel_acc -= notches * 120
             if notches:
                 self.slice_scroll.emit(notches * max(int(self.wheel_slices), 1))
-        elif ev.pixelDelta().y():
-            self.slice_scroll.emit((1 if ev.pixelDelta().y() > 0 else -1) * max(int(self.wheel_slices), 1))
         ev.accept()
 
     def mouseClickEvent(self, ev) -> None:
@@ -169,6 +191,7 @@ class DrawImage(pg.ImageItem):
     def __init__(self) -> None:
         super().__init__(axisOrder="row-major")
         self.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
+        self.setAutoDownsample(True)
 
     def _which(self, ev) -> str:
         return "right" if ev.button() == Qt.MouseButton.RightButton else "left"
@@ -198,6 +221,10 @@ class PlaneView(QWidget):
     slice_changed = Signal(str, int)
     crosshair = Signal(str, int, int, int)
     box_dragged = Signal(str, tuple, tuple, bool)
+    box_anchor = Signal(str, tuple, str)
+    box_select = Signal(bool)
+    box_picked = Signal(int)
+    seed_clicked = Signal(str, int, int, int)
     tool_event = Signal(str, float, float, str, str)
     undo_requested = Signal()
 
@@ -210,24 +237,31 @@ class PlaneView(QWidget):
         self._row_mm = 1.0
         self._drag_start: tuple[int, int, int] | None = None
         self._edit_tool = "box"
+        self._seed_mode = False
+        self._region: Box | None = None
+        self._hits: list[tuple[int, Box]] = []
         self.graphics = pg.GraphicsLayoutWidget()
         self.graphics.setBackground("#101010")
         self.box = NavViewBox()
         self.graphics.addItem(self.box)
         self.image = DrawImage()
         self.box.addItem(self.image)
+        self.image.setAutoDownsample(True)
         self.hline = pg.InfiniteLine(angle=0, pen=pg.mkPen("#5ec8ff", width=1))
         self.vline = pg.InfiniteLine(angle=90, pen=pg.mkPen("#5ec8ff", width=1))
         self.rect = pg.PlotCurveItem(pen=pg.mkPen("#ffd24a", width=2))
+        self.others = pg.PlotCurveItem(pen=pg.mkPen("#8d8260", width=1))
+        self.handles = pg.PlotCurveItem(pen=pg.mkPen("#ffd24a", width=1))
         self.pen_line = pg.PlotCurveItem(pen=pg.mkPen("#7dff6a", width=1))
-        self.pen_marks = pg.ScatterPlotItem(pxMode=True)
+        self.pen_start = pg.PlotCurveItem(pen=pg.mkPen("#7dff6a", width=1))
+        self.pen_end = pg.PlotCurveItem(pen=pg.mkPen("#ffb020", width=1))
         self.poly_line = pg.PlotCurveItem(pen=pg.mkPen("#ffe14a", width=1))
-        self.poly_anchors = pg.ScatterPlotItem(
-            pxMode=True, size=4, symbol="s",
-            pen=pg.mkPen("#ffe14a", width=1), brush=pg.mkBrush(0, 0, 0, 0),
-        )
+        self.poly_anchors = pg.PlotCurveItem(pen=pg.mkPen("#ffe14a", width=1))
         self._marks: list[pg.TextItem] = []
-        for item in (self.hline, self.vline, self.rect, self.pen_line, self.pen_marks, self.poly_line, self.poly_anchors):
+        for item in (
+            self.hline, self.vline, self.others, self.rect, self.handles, self.pen_line,
+            self.pen_start, self.pen_end, self.poly_line, self.poly_anchors,
+        ):
             item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             self.box.addItem(item)
         self.box.undo_clicked.connect(self.undo_requested.emit)
@@ -256,6 +290,9 @@ class PlaneView(QWidget):
         layout.addWidget(row)
         layout.addWidget(self.slider)
 
+    def set_seed_mode(self, on: bool) -> None:
+        self._seed_mode = bool(on)
+
     def set_edit_tool(self, tool: str) -> None:
         self._edit_tool = tool
         self.box.edit_tool = tool
@@ -272,25 +309,24 @@ class PlaneView(QWidget):
             tol = 2.5
         return float(np.clip(tol, 1.5, 4.0))
 
+    def _mark_half(self) -> float:
+        return max(self._col_mm, self._row_mm) * 2.0
+
     def show_pen(self, points: list[tuple[float, float]]) -> None:
         if len(points) < 1:
             self.pen_line.setData([], [])
-            self.pen_marks.setData([], [])
+            self.pen_start.setData([], [])
+            self.pen_end.setData([], [])
             return
         xs = [p[0] * self._col_mm + self._col_mm / 2.0 for p in points]
         ys = [p[1] * self._row_mm + self._row_mm / 2.0 for p in points]
         self.pen_line.setData(xs, ys)
-        mark_x = [xs[0]]
-        mark_y = [ys[0]]
-        pens = [pg.mkPen("#7dff6a", width=1)]
+        half = self._mark_half()
+        self.pen_start.setData(*_square_loops([xs[0]], [ys[0]], half))
         if len(points) > 1 and float(np.hypot(points[-1][0] - points[0][0], points[-1][1] - points[0][1])) > 0.5:
-            mark_x.append(xs[-1])
-            mark_y.append(ys[-1])
-            pens.append(pg.mkPen("#ffb020", width=1))
-        self.pen_marks.setData(
-            x=mark_x, y=mark_y, symbol="s", size=8,
-            pen=pens, brush=pg.mkBrush(0, 0, 0, 0),
-        )
+            self.pen_end.setData(*_square_loops([xs[-1]], [ys[-1]], half))
+        else:
+            self.pen_end.setData([], [])
 
     def show_polygon(self, paths: list[np.ndarray]) -> None:
         xs: list[float] = []
@@ -313,7 +349,7 @@ class PlaneView(QWidget):
             ax.extend(cols.tolist())
             ay.extend(rows.tolist())
         self.poly_line.setData(xs, ys)
-        self.poly_anchors.setData(ax, ay)
+        self.poly_anchors.setData(*_square_loops(ax, ay, self._mark_half()))
 
     def set_wheel_slices(self, count: int) -> None:
         self.box.wheel_slices = max(int(count), 1)
@@ -333,7 +369,9 @@ class PlaneView(QWidget):
         self._col_mm = max(float(col_mm), 1e-3)
         self._row_mm = max(float(row_mm), 1e-3)
         self.caption.setText(title)
-        self.image.setImage(np.ascontiguousarray(rgb), autoLevels=False)
+        # 浮点 0–1 且关闭自动色阶时，pyqtgraph 绘制会因缺少 levels 失败，三个断面都是空白。
+        shown = np.clip(np.asarray(rgb, dtype=np.float32) * 255.0, 0, 255).astype(np.uint8)
+        self.image.setImage(np.ascontiguousarray(shown), autoLevels=False)
         rows, cols = rgb.shape[:2]
         self.image.setRect(QRectF(0, 0, cols * self._col_mm, rows * self._row_mm))
         self.slider.blockSignals(True)
@@ -342,45 +380,99 @@ class PlaneView(QWidget):
         self.slider.setValue(int(index[axis]))
         self.slider.blockSignals(False)
 
+    def set_crosshair_visible(self, on: bool) -> None:
+        self.hline.setVisible(on)
+        self.vline.setVisible(on)
+
     def show_crosshair(self, i: int, j: int, k: int) -> None:
         col, row = voxel_to_display(self.plane, i, j, k, self._shape)
         self.vline.setPos(col * self._col_mm + self._col_mm / 2.0)
         self.hline.setPos(row * self._row_mm + self._row_mm / 2.0)
 
-    def show_box(self, box: Box | None, i: int, j: int, k: int) -> None:
-        if box is None:
-            self.rect.setData([], [])
-            return
-        region = box.normalized()
+    def _display_bounds(self, region: Box, i: int, j: int, k: int) -> tuple[float, float, float, float]:
+        """这一层上框的外沿，单位是显示像素。闭区间体素各算一整格。"""
         corners = {
             "axial": (
                 (region.i0, region.j0, k),
-                (region.i1, region.j0, k),
                 (region.i1, region.j1, k),
-                (region.i0, region.j1, k),
             ),
             "coronal": (
                 (region.i0, j, region.k0),
-                (region.i1, j, region.k0),
                 (region.i1, j, region.k1),
-                (region.i0, j, region.k1),
             ),
             "sagittal": (
                 (i, region.j0, region.k0),
-                (i, region.j1, region.k0),
                 (i, region.j1, region.k1),
-                (i, region.j0, region.k1),
             ),
         }[self.plane]
-        xs, ys = [], []
-        for voxel in list(corners) + [corners[0]]:
+        cols, rows = [], []
+        for voxel in corners:
             col, row = voxel_to_display(self.plane, *voxel, self._shape)
-            xs.append(col * self._col_mm + self._col_mm / 2.0)
-            ys.append(row * self._row_mm + self._row_mm / 2.0)
-        inside = region.slice_inside(self.plane, i, j, k)
-        color = "#ffd24a" if inside else "#8d8260"
-        self.rect.setPen(pg.mkPen(color, width=2, style=Qt.PenStyle.SolidLine if inside else Qt.PenStyle.DashLine))
+            cols.append(col)
+            rows.append(row)
+        return min(cols), max(cols), min(rows), max(rows)
+
+    def _outline_mm(self, region: Box, i: int, j: int, k: int) -> tuple[list[float], list[float]]:
+        c0, c1, r0, r1 = self._display_bounds(region, i, j, k)
+        x0, x1 = c0 * self._col_mm, (c1 + 1.0) * self._col_mm
+        y0, y1 = r0 * self._row_mm, (r1 + 1.0) * self._row_mm
+        return [x0, x1, x1, x0, x0], [y0, y0, y1, y1, y0]
+
+    def show_box(self, box: Box | None, i: int, j: int, k: int, *, selected: bool = False) -> None:
+        self.show_boxes([], box, None, selected, i, j, k)
+
+    def show_boxes(
+        self,
+        lesions: list[tuple[int, Box]],
+        active: Box | None,
+        active_id: int | None,
+        selected: bool,
+        i: int,
+        j: int,
+        k: int,
+    ) -> None:
+        """当前层与框相交才画。选中的框用外沿，长宽包含两端整格体素。"""
+        self._hits = []
+        loops_x: list[float] = []
+        loops_y: list[float] = []
+        seen: set[int] = set()
+        for lesion_id, box in lesions:
+            if active_id is not None and lesion_id == active_id:
+                continue
+            if lesion_id in seen:
+                continue
+            seen.add(lesion_id)
+            region = box.normalized()
+            if not region.slice_inside(self.plane, i, j, k):
+                continue
+            self._hits.append((int(lesion_id), region))
+            xs, ys = self._outline_mm(region, i, j, k)
+            loops_x.extend(xs)
+            loops_y.extend(ys)
+            loops_x.append(np.nan)
+            loops_y.append(np.nan)
+        self.others.setData(loops_x, loops_y)
+        if active is None:
+            self._region = None
+            self.rect.setData([], [])
+            self.handles.setData([], [])
+            return
+        region = active.normalized()
+        if not region.slice_inside(self.plane, i, j, k):
+            self._region = None
+            self.rect.setData([], [])
+            self.handles.setData([], [])
+            return
+        self._region = region
+        if active_id is not None and active_id not in seen:
+            self._hits.append((int(active_id), region))
+        xs, ys = self._outline_mm(region, i, j, k)
+        self.rect.setPen(pg.mkPen("#ffd24a" if selected else "#8d8260", width=2 if selected else 1))
         self.rect.setData(xs, ys)
+        if selected:
+            self.handles.setData(*_square_loops(xs[:4], ys[:4], self._mark_half()))
+        else:
+            self.handles.setData([], [])
 
     def show_marks(self, marks: list[tuple[str, float, float, str]]) -> None:
         for item in self._marks:
@@ -399,7 +491,100 @@ class PlaneView(QWidget):
             self._marks.append(item)
 
     def _pixel(self, pos) -> tuple[float, float]:
-        return float(pos.x()) / self._col_mm, float(pos.y()) / self._row_mm
+        # 鼠标位置已经是图像自己的像素坐标。间距只用于把框画到毫米网格上。
+        return float(pos.x()), float(pos.y())
+
+    def _edge_table(self, region: Box) -> tuple[tuple[str, float, str], ...]:
+        plane = self.plane
+        i, j, k = self._index
+        shape = self._shape
+        if plane == "axial":
+            return (
+                ("i0", voxel_to_display(plane, region.i0, region.j0, k, shape)[0], "col"),
+                ("i1", voxel_to_display(plane, region.i1, region.j0, k, shape)[0], "col"),
+                ("j0", voxel_to_display(plane, region.i0, region.j0, k, shape)[1], "row"),
+                ("j1", voxel_to_display(plane, region.i0, region.j1, k, shape)[1], "row"),
+            )
+        if plane == "coronal":
+            return (
+                ("i0", voxel_to_display(plane, region.i0, j, region.k0, shape)[0], "col"),
+                ("i1", voxel_to_display(plane, region.i1, j, region.k0, shape)[0], "col"),
+                ("k0", voxel_to_display(plane, region.i0, j, region.k0, shape)[1], "row"),
+                ("k1", voxel_to_display(plane, region.i0, j, region.k1, shape)[1], "row"),
+            )
+        return (
+            ("j0", voxel_to_display(plane, i, region.j0, region.k0, shape)[0], "col"),
+            ("j1", voxel_to_display(plane, i, region.j1, region.k0, shape)[0], "col"),
+            ("k0", voxel_to_display(plane, i, region.j0, region.k0, shape)[1], "row"),
+            ("k1", voxel_to_display(plane, i, region.j0, region.k1, shape)[1], "row"),
+        )
+
+    def _covers(self, region: Box, col: float, row: float) -> bool:
+        c0, c1, r0, r1 = self._display_bounds(region, *self._index)
+        return c0 <= col <= c1 + 1.0 and r0 <= row <= r1 + 1.0
+
+    def _box_at(self, col: float, row: float) -> int | None:
+        found: int | None = None
+        best: float | None = None
+        for lesion_id, region in self._hits:
+            if not self._covers(region, col, row):
+                continue
+            c0, c1, r0, r1 = self._display_bounds(region, *self._index)
+            area = (c1 - c0 + 1.0) * (r1 - r0 + 1.0)
+            if best is None or area < best:
+                best = area
+                found = int(lesion_id)
+        return found
+
+    def _classify(self, col: float, row: float) -> str:
+        """outside、inside，或抓住的边，例如 i0、j1、i0k1。
+
+        很薄的一边不当成边，这样中心仍可拖动平移。边带不超过该边长度的四分之一。
+        """
+        region = self._region
+        if region is None:
+            return "outside"
+        edges = self._edge_table(region)
+        cols = [coord for _name, coord, kind in edges if kind == "col"]
+        rows = [coord for _name, coord, kind in edges if kind == "row"]
+        cmin, cmax = min(cols), max(cols)
+        rmin, rmax = min(rows), max(rows)
+        width = cmax - cmin
+        height = rmax - rmin
+        tol_c = 0.0 if width < 1.0 else min(6.0, width * 0.25)
+        tol_r = 0.0 if height < 1.0 else min(6.0, height * 0.25)
+        closest: dict[str, tuple[float, str]] = {}
+        for name, coord, kind in edges:
+            tol = tol_c if kind == "col" else tol_r
+            if tol <= 0.0:
+                continue
+            value = col if kind == "col" else row
+            other = row if kind == "col" else col
+            other_min, other_max = (rmin, rmax) if kind == "col" else (cmin, cmax)
+            other_tol = tol_r if kind == "col" else tol_c
+            dist = abs(value - coord)
+            if dist <= tol and other_min - other_tol <= other <= other_max + 1.0 + other_tol:
+                axis = name[0]
+                held = closest.get(axis)
+                if held is None or dist < held[0]:
+                    closest[axis] = (dist, name)
+        near = [item[1] for item in closest.values()]
+        if near:
+            order = ("i0", "i1", "j0", "j1", "k0", "k1")
+            return "".join(name for name in order if name in near)
+        if self._covers(region, col, row):
+            return "inside"
+        return "outside"
+
+    def _emit_pick(self, col: float, row: float) -> None:
+        picked = self._box_at(col, row)
+        if picked is None:
+            return
+        for lesion_id, region in self._hits:
+            if lesion_id == picked:
+                self._region = region
+                break
+        self.box_picked.emit(picked)
 
     def _voxel(self, pos) -> tuple[int, int, int]:
         col, row = self._pixel(pos)
@@ -416,6 +601,13 @@ class PlaneView(QWidget):
             return
         if button != "left":
             return
+        if self._seed_mode:
+            voxel = self._voxel(pos)
+            self.seed_clicked.emit(self.plane, *voxel)
+            return
+        col, row = self._pixel(pos)
+        self._emit_pick(col, row)
+        self.box_select.emit(self._classify(col, row) != "outside")
         voxel = self._voxel(pos)
         self.crosshair.emit(self.plane, *voxel)
 
@@ -431,6 +623,9 @@ class PlaneView(QWidget):
         end_voxel = self._voxel(pos)
         if self._drag_start is None:
             self._drag_start = start_voxel
+            down_col, down_row = self._pixel(start)
+            self._emit_pick(down_col, down_row)
+            self.box_anchor.emit(self.plane, start_voxel, self._classify(down_col, down_row))
         self.box_dragged.emit(self.plane, self._drag_start, end_voxel, False)
 
     def _on_finish(self, start, pos, button: str = "left") -> None:

@@ -50,6 +50,121 @@ class GeometryTests(unittest.TestCase):
     def test_self_check(self) -> None:
         self.assertIn("自检通过", self_check())
 
+    def test_slice_image_is_painted(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from viewer import PlaneView
+
+        _ = QApplication.instance() or QApplication([])
+        view = PlaneView("axial", "轴位", "R", "L")
+        rgb = np.zeros((32, 40, 3), np.float32)
+        rgb[8:24, 10:30] = 0.8
+        view.set_image(rgb, (40, 32, 8), (20, 16, 4), 1.5, 1.5, 7, "轴位")
+        view.image.render()
+        image = view.image.qimage
+        self.assertFalse(image.isNull())
+        self.assertEqual((image.width(), image.height()), (40, 32))
+        self.assertGreater(image.pixelColor(20, 16).red(), 100)
+        self.assertLess(image.pixelColor(0, 0).red(), 10)
+        placed = view.image.mapRectToParent(view.image.boundingRect())
+        view.show()
+        view.box.autoRange()
+        view.show_box(Box(4, 20, 6, 22, 1, 6), 10, 12, 4, selected=True)
+        view.show_pen([(2.0, 3.0), (8.0, 9.0), (4.0, 12.0)])
+        QApplication.processEvents()
+        (x0, x1), (y0, y1) = view.box.viewRange()
+        center = placed.center()
+        self.assertLess(x0, center.x())
+        self.assertGreater(x1, center.x())
+        self.assertLess(min(y0, y1), center.y())
+        self.assertGreater(max(y0, y1), center.y())
+        view.close()
+
+    def test_wheel_over_the_image_changes_slice(self) -> None:
+        from PySide6.QtCore import QPoint, QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        from PySide6.QtWidgets import QApplication
+
+        from viewer import PlaneView
+
+        _ = QApplication.instance() or QApplication([])
+        view = PlaneView("axial", "轴位", "R", "L")
+        view.resize(420, 360)
+        view.show()
+        QApplication.processEvents()
+        steps: list[int] = []
+        view.slice_changed.connect(lambda *_: steps.append(1))
+        center = view.graphics.viewport().rect().center()
+        event = QWheelEvent(
+            QPointF(center),
+            QPointF(view.graphics.mapToGlobal(center)),
+            QPoint(0, 0),
+            QPoint(0, 120),
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+            Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(view.graphics.viewport(), event)
+        QApplication.processEvents()
+        view.close()
+        self.assertTrue(steps)
+
+    def test_box_starts_at_the_cursor_and_can_be_selected(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from viewer import PlaneView
+
+        _ = QApplication.instance() or QApplication([])
+        view = PlaneView("axial", "轴位", "R", "L")
+        view._col_mm = 1.37
+        view._row_mm = 3.27
+
+        class _Pos:
+            def __init__(self, x: float, y: float) -> None:
+                self._x = x
+                self._y = y
+
+            def x(self) -> float:
+                return self._x
+
+            def y(self) -> float:
+                return self._y
+
+        self.assertEqual(view._pixel(_Pos(80, 40)), (80.0, 40.0))
+        view._shape = (40, 40, 12)
+        view._index = (0, 0, 5)
+        view._region = Box(10, 30, 10, 30, 2, 8)
+        inside = voxel_to_display("axial", 20, 20, 5, view._shape)
+        outside = voxel_to_display("axial", 2, 2, 5, view._shape)
+        self.assertEqual(view._classify(*inside), "inside")
+        self.assertEqual(view._classify(*outside), "outside")
+        edge = voxel_to_display("axial", 10, 20, 5, view._shape)
+        self.assertIn("i0", view._classify(*edge))
+        view._region = Box(15, 15, 8, 28, 2, 8)
+        center = voxel_to_display("axial", 15, 18, 5, view._shape)
+        self.assertEqual(view._classify(*center), "inside")
+        end = voxel_to_display("axial", 15, 8, 5, view._shape)
+        self.assertIn("j0", view._classify(*end))
+        view.show_box(Box(10, 15, 4, 9, 2, 5), 12, 6, 3, selected=True)
+        view._shape = (40, 20, 8)
+        view._index = (12, 6, 3)
+        view._col_mm = 2.0
+        view._row_mm = 5.0
+        view.show_box(Box(10, 15, 4, 9, 2, 5), 12, 6, 3, selected=True)
+        xs, ys = view.rect.getData()
+        self.assertAlmostEqual(float(np.max(xs) - np.min(xs)), 12.0)
+        self.assertAlmostEqual(float(np.max(ys) - np.min(ys)), 30.0)
+        view.show_boxes(
+            [(1, Box(10, 15, 4, 9, 2, 5)), (2, Box(1, 3, 1, 2, 2, 5))],
+            Box(10, 15, 4, 9, 2, 5), 1, True, 12, 6, 3,
+        )
+        wide = voxel_to_display("axial", 12, 6, 3, view._shape)
+        thin = voxel_to_display("axial", 2, 1, 3, view._shape)
+        self.assertEqual(view._box_at(*wide), 1)
+        self.assertEqual(view._box_at(*thin), 2)
+        view.close()
+
     def test_display_roundtrip(self) -> None:
         shape = (16, 18, 12)
         for plane, voxel in (
@@ -81,9 +196,120 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual((again.j0, again.j1), (3, 8))
         self.assertEqual((again.k0, again.k1), (1, 9))
         self.assertEqual((again.i0, again.i1), (2, 7))
+        moved = again.translated("axial", (2, 3, 1), (4, 5, 1))
+        self.assertEqual((moved.i0, moved.i1, moved.j0, moved.j1), (4, 9, 5, 10))
+        self.assertEqual((moved.k0, moved.k1), (1, 9))
+        sized = moved.resized("i1j0", (8, 2, 1))
+        self.assertEqual((sized.i0, sized.i1, sized.j0, sized.j1), (4, 8, 2, 10))
 
 
 class AppTests(unittest.TestCase):
+    def test_selected_box_moves_without_restarting(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from logging_setup import setup_logging
+        from main_window import MainWindow
+
+        setup_logging(debug=False)
+        _ = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "p100_20240101"
+            _write_patient(folder)
+            window = MainWindow(Path(tmp))
+            self.assertTrue(window.load_patient(folder, sync=True))
+            window._box = Box(4, 8, 5, 9, 2, 6)
+            window._box_selected = True
+            window._on_box_anchor("axial", (6, 7, 4), "inside")
+            window._on_box_drag("axial", (6, 7, 4), (7, 8, 4), True)
+            region = window._box.normalized()
+            self.assertEqual((region.i0, region.i1, region.j0, region.j1), (5, 9, 6, 10))
+            self.assertEqual((region.k0, region.k1), (2, 6))
+            window._box_selected = False
+            window._on_box_anchor("axial", (1, 1, 4), "outside")
+            window._on_box_drag("axial", (1, 1, 4), (3, 3, 4), True)
+            region = window._box.normalized()
+            self.assertEqual((region.i0, region.i1, region.j0, region.j1), (1, 3, 1, 3))
+            self.assertEqual((region.k0, region.k1), (2, 6))
+            self.assertTrue(window._box_selected)
+            window._box_selected = True
+            window._move_base = window._box.normalized()
+            window._on_box_anchor("axial", (1, 2, 4), "i0")
+            window._on_box_drag("axial", (1, 2, 4), (0, 2, 4), True)
+            self.assertEqual(window._box.normalized().i0, 0)
+            self.assertEqual(window._box.normalized().i1, 3)
+            self.assertTrue(window._save())
+            window.close()
+
+    def test_double_click_returns_to_the_lesion(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from logging_setup import setup_logging
+        from main_window import MainWindow
+
+        setup_logging(debug=False)
+        _ = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "p100_20240101"
+            _write_patient(folder)
+            window = MainWindow(Path(tmp))
+            self.assertTrue(window.load_patient(folder, sync=True))
+            hot = tuple(int(v) for v in np.unravel_index(int(np.argmax(window.study.pet)), window.study.pet.shape))
+            window._ijk = hot
+            window._on_box_anchor("axial", (hot[0] - 2, hot[1] - 2, hot[2]), "outside")
+            window._on_box_drag(
+                "axial", (hot[0] - 2, hot[1] - 2, hot[2]), (hot[0] + 2, hot[1] + 2, hot[2]), True
+            )
+            window._ijk = (0, 0, 0)
+            window._focus_lesion(0)
+            self.assertEqual(window._selected, 1)
+            self.assertTrue(window._box_selected)
+            self.assertEqual(window._ijk[2], hot[2])
+            self.assertTrue(window.btn_outline.isChecked())
+            self.assertTrue(window._save())
+            window.close()
+
+    def test_release_and_seed_create_rois_and_mark_unsaved(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from logging_setup import setup_logging
+        from main_window import MainWindow
+
+        setup_logging(debug=False)
+        _ = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "p100_20240101"
+            _write_patient(folder)
+            window = MainWindow(Path(tmp))
+            self.assertTrue(window.load_patient(folder, sync=True))
+            hot = tuple(int(v) for v in np.unravel_index(int(np.argmax(window.study.pet)), window.study.pet.shape))
+            window._ijk = hot
+            window._on_box_anchor("axial", (hot[0] - 2, hot[1] - 2, hot[2]), "outside")
+            window._on_box_drag(
+                "axial", (hot[0] - 2, hot[1] - 2, hot[2]), (hot[0] + 2, hot[1] + 2, hot[2]), True
+            )
+            self.assertEqual([item.lesion_id for item in window.lesions], [1])
+            self.assertGreater(window.lesions[0].voxel_count, 0)
+            self.assertTrue(window._dirty)
+            self.assertTrue(window.btn_outline.isChecked())
+            self.assertIn("*", window.windowTitle())
+            window._on_box_anchor("coronal", (hot[0] - 2, hot[1], hot[2] - 2), "outside")
+            window._on_box_drag(
+                "coronal", (hot[0] - 2, hot[1], hot[2] - 2), (hot[0] + 2, hot[1], hot[2] + 2), True
+            )
+            self.assertEqual([item.lesion_id for item in window.lesions], [1])
+            window.btn_seed.setChecked(True)
+            window._on_seed("axial", hot[0], hot[1], hot[2])
+            self.assertEqual([item.lesion_id for item in window.lesions], [1, 2])
+            self.assertGreater(window.lesions[-1].voxel_count, 0)
+            cold = window.study.pet.copy()
+            window.study.pet[:] = 0
+            window._on_seed("axial", 1, 1, 1)
+            self.assertEqual(window.lesions[-1].voxel_count, 0)
+            window.study.pet[:] = cold
+            self.assertTrue(window._save())
+            self.assertNotIn("*", window.windowTitle())
+            window.close()
+
     def test_order_stays_fixed_and_files_roundtrip(self) -> None:
         from PySide6.QtWidgets import QApplication
 
@@ -101,6 +327,8 @@ class AppTests(unittest.TestCase):
                 ["a001_20240101", "b005_20240102", "c009_20240103"],
             )
             window = MainWindow(root)
+            self.assertEqual(window.suv_max.value(), 6.0)
+            self.assertTrue(window.chk_cross.isChecked())
             names = [window.browser.topLevelItem(i).text(0) for i in range(3)]
             self.assertEqual(
                 names,
@@ -184,6 +412,7 @@ class AppTests(unittest.TestCase):
 
             window._ijk = peaks[0]
             window.btn_outline.setChecked(True)
+            window._refresh()
             self.assertEqual(_mark_text(window.axial), ["1", "2"])
             self.assertEqual(_mark_text(window.coronal), ["1", "2"])
             self.assertEqual(_mark_text(window.sagittal), ["1"])

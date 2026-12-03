@@ -161,3 +161,33 @@ class Box:
         k0, k1 = sorted((start[2], end[2]))
         i0, i1 = (start[0], start[0]) if reset_fixed else (cur.i0, cur.i1)
         return Box(i0, i1, j0, j1, k0, k1)
+
+    def translated(self, plane: str, start: tuple[int, int, int], end: tuple[int, int, int]) -> "Box":
+        """选中后拖内部：只平移这个断面上的两个轴，大小和第三轴不变。"""
+        box = self.normalized()
+        if plane == "axial":
+            di, dj = end[0] - start[0], end[1] - start[1]
+            return Box(box.i0 + di, box.i1 + di, box.j0 + dj, box.j1 + dj, box.k0, box.k1)
+        if plane == "coronal":
+            di, dk = end[0] - start[0], end[2] - start[2]
+            return Box(box.i0 + di, box.i1 + di, box.j0, box.j1, box.k0 + dk, box.k1 + dk)
+        dj, dk = end[1] - start[1], end[2] - start[2]
+        return Box(box.i0, box.i1, box.j0 + dj, box.j1 + dj, box.k0 + dk, box.k1 + dk)
+
+    def resized(self, edge: str, end: tuple[int, int, int]) -> "Box":
+        """拖边缘或角：只改被抓住的那一条或两条边。"""
+        box = self.normalized()
+        i0, i1, j0, j1, k0, k1 = box.i0, box.i1, box.j0, box.j1, box.k0, box.k1
+        if "i0" in edge:
+            i0 = end[0]
+        if "i1" in edge:
+            i1 = end[0]
+        if "j0" in edge:
+            j0 = end[1]
+        if "j1" in edge:
+            j1 = end[1]
+        if "k0" in edge:
+            k0 = end[2]
+        if "k1" in edge:
+            k1 = end[2]
+        return Box(i0, i1, j0, j1, k0, k1).normalized()
