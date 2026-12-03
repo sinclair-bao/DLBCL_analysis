@@ -29,10 +29,12 @@ _PALETTE = np.array(
 _SELECTED = np.array([1.00, 0.92, 0.20], dtype=np.float32)
 
 
-def _hot(values: np.ndarray, vmin: float, vmax: float) -> np.ndarray:
+def _pet_color(values: np.ndarray, vmin: float, vmax: float, gray: bool) -> np.ndarray:
     denom = max(vmax - vmin, 1e-6)
     safe = np.nan_to_num(np.asarray(values, dtype=np.float32), nan=vmin, posinf=vmax, neginf=vmin)
     n = np.clip((safe - vmin) / denom, 0.0, 1.0)
+    if gray:
+        return np.stack([n, n, n], axis=-1)
     return np.stack(
         [np.clip(n * 3.0, 0.0, 1.0), np.clip(n * 3.0 - 1.0, 0.0, 1.0), np.clip(n * 3.0 - 2.0, 0.0, 1.0)],
         axis=-1,
@@ -53,13 +55,14 @@ def compose_slice(
     selected_label: int,
     outline: bool = False,
     hide_label: int = 0,
+    pet_gray: bool = False,
 ) -> np.ndarray:
     lo = wl - max(ww, 1.0) / 2.0
     hi = wl + max(ww, 1.0) / 2.0
     ct_safe = np.nan_to_num(np.asarray(ct, dtype=np.float32), nan=lo, posinf=hi, neginf=lo)
     gray_v = np.clip((ct_safe - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
     gray = np.stack([gray_v, gray_v, gray_v], axis=-1)
-    pet_rgb = _hot(pet, suv_min, suv_max)
+    pet_rgb = _pet_color(pet, suv_min, suv_max, pet_gray)
     if mode == "ct":
         rgb = gray
     elif mode == "pet":
@@ -126,6 +129,10 @@ def _square_loops(xs, ys, half: float) -> tuple[list[float], list[float]]:
         out_x.extend((x - half, x + half, x + half, x - half, x - half, np.nan))
         out_y.extend((y - half, y - half, y + half, y + half, y - half, np.nan))
     return out_x, out_y
+
+
+_THIN_GRAB = 12.0
+_THIN_CENTER = 4.0
 
 
 def _wheel_delta(ev) -> int:
@@ -470,9 +477,23 @@ class PlaneView(QWidget):
         self.rect.setPen(pg.mkPen("#ffd24a" if selected else "#8d8260", width=2 if selected else 1))
         self.rect.setData(xs, ys)
         if selected:
-            self.handles.setData(*_square_loops(xs[:4], ys[:4], self._mark_half()))
+            self.handles.setData(*_square_loops(*self._handle_points(xs, ys), self._mark_half()))
         else:
             self.handles.setData([], [])
+
+    def _handle_points(self, xs: list[float], ys: list[float]) -> tuple[list[float], list[float]]:
+        """一层厚的框，控制点拉开到线的两侧，避免四个点叠在一起。"""
+        hx = list(xs[:4])
+        hy = list(ys[:4])
+        if len(hx) < 4:
+            return hx, hy
+        if abs(xs[1] - xs[0]) < self._col_mm * 2:
+            shift = _THIN_GRAB * self._col_mm
+            hx = [xs[0] - shift, xs[1] + shift, xs[2] + shift, xs[3] - shift]
+        if abs(ys[2] - ys[0]) < self._row_mm * 2:
+            shift = _THIN_GRAB * self._row_mm
+            hy = [ys[0] - shift, ys[1] - shift, ys[2] + shift, ys[3] + shift]
+        return hx, hy
 
     def show_marks(self, marks: list[tuple[str, float, float, str]]) -> None:
         for item in self._marks:
@@ -521,7 +542,20 @@ class PlaneView(QWidget):
 
     def _covers(self, region: Box, col: float, row: float) -> bool:
         c0, c1, r0, r1 = self._display_bounds(region, *self._index)
+        if c1 - c0 < 1.0:
+            c0 -= _THIN_GRAB
+            c1 += _THIN_GRAB
+        if r1 - r0 < 1.0:
+            r0 -= _THIN_GRAB
+            r1 += _THIN_GRAB
         return c0 <= col <= c1 + 1.0 and r0 <= row <= r1 + 1.0
+
+    def _thin_edge(self, axis: str, mouse: float, line: float) -> str:
+        """一层厚时，线的两侧分别对应两条边。显示坐标较小的一侧，除矢状位的 j 外是较大的体素号。"""
+        smaller = mouse < line
+        if axis == "j" and self.plane == "sagittal":
+            return "j0" if smaller else "j1"
+        return f"{axis}1" if smaller else f"{axis}0"
 
     def _box_at(self, col: float, row: float) -> int | None:
         found: int | None = None
@@ -551,9 +585,20 @@ class PlaneView(QWidget):
         rmin, rmax = min(rows), max(rows)
         width = cmax - cmin
         height = rmax - rmin
-        tol_c = 0.0 if width < 1.0 else min(6.0, width * 0.25)
-        tol_r = 0.0 if height < 1.0 else min(6.0, height * 0.25)
+        thin_c = width < 1.0
+        thin_r = height < 1.0
+        tol_c = 0.0 if thin_c else min(6.0, width * 0.25)
+        tol_r = 0.0 if thin_r else min(6.0, height * 0.25)
         closest: dict[str, tuple[float, str]] = {}
+        if thin_c and abs(col - cmin) > _THIN_CENTER and abs(col - cmin) <= _THIN_GRAB:
+            if rmin - _THIN_GRAB <= row <= rmax + 1.0 + _THIN_GRAB:
+                closest["i" if self.plane != "sagittal" else "j"] = (
+                    abs(col - cmin), self._thin_edge("i" if self.plane != "sagittal" else "j", col, cmin),
+                )
+        if thin_r and abs(row - rmin) > _THIN_CENTER and abs(row - rmin) <= _THIN_GRAB:
+            axis = "k" if self.plane != "axial" else "j"
+            if cmin - _THIN_GRAB <= col <= cmax + 1.0 + _THIN_GRAB:
+                closest[axis] = (abs(row - rmin), self._thin_edge(axis, row, rmin))
         for name, coord, kind in edges:
             tol = tol_c if kind == "col" else tol_r
             if tol <= 0.0:

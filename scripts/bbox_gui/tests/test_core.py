@@ -50,6 +50,23 @@ class GeometryTests(unittest.TestCase):
     def test_self_check(self) -> None:
         self.assertIn("自检通过", self_check())
 
+    def test_pet_can_be_shown_in_gray(self) -> None:
+        from viewer import compose_slice
+
+        ct = np.zeros((4, 4), np.float32)
+        pet = np.zeros((4, 4), np.float32)
+        pet[1, 1] = 3.0
+        common = dict(wl=40, ww=400, suv_min=0, suv_max=6, fusion=0.45, selected_label=0)
+        hot = compose_slice(ct, pet, None, mode="pet", **common)
+        gray = compose_slice(ct, pet, None, mode="pet", pet_gray=True, **common)
+        self.assertGreater(float(hot[1, 1, 0]), float(hot[1, 1, 2]))
+        self.assertAlmostEqual(float(gray[1, 1, 0]), float(gray[1, 1, 1]), places=5)
+        self.assertAlmostEqual(float(gray[1, 1, 1]), float(gray[1, 1, 2]), places=5)
+        self.assertAlmostEqual(float(gray[1, 1, 0]), 0.5, places=5)
+        fused = compose_slice(ct, pet, None, mode="fusion", pet_gray=True, **common)
+        self.assertAlmostEqual(float(fused[1, 1, 0]), float(fused[1, 1, 1]), places=5)
+        self.assertAlmostEqual(float(fused[1, 1, 1]), float(fused[1, 1, 2]), places=5)
+
     def test_slice_image_is_painted(self) -> None:
         from PySide6.QtWidgets import QApplication
 
@@ -146,6 +163,9 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(view._classify(*center), "inside")
         end = voxel_to_display("axial", 15, 8, 5, view._shape)
         self.assertIn("j0", view._classify(*end))
+        side = voxel_to_display("axial", 15, 18, 5, view._shape)
+        self.assertIn("i1", view._classify(side[0] - 8.0, side[1]))
+        self.assertIn("i0", view._classify(side[0] + 8.0, side[1]))
         view.show_box(Box(10, 15, 4, 9, 2, 5), 12, 6, 3, selected=True)
         view._shape = (40, 20, 8)
         view._index = (12, 6, 3)
@@ -229,7 +249,7 @@ class AppTests(unittest.TestCase):
             window._on_box_drag("axial", (1, 1, 4), (3, 3, 4), True)
             region = window._box.normalized()
             self.assertEqual((region.i0, region.i1, region.j0, region.j1), (1, 3, 1, 3))
-            self.assertEqual((region.k0, region.k1), (2, 6))
+            self.assertEqual((region.k0, region.k1), (4, 4))
             self.assertTrue(window._box_selected)
             window._box_selected = True
             window._move_base = window._box.normalized()
@@ -268,6 +288,39 @@ class AppTests(unittest.TestCase):
             self.assertTrue(window._save())
             window.close()
 
+    def test_row_delete_removes_roi_and_box(self) -> None:
+        from PySide6.QtWidgets import QApplication
+
+        from logging_setup import setup_logging
+        from main_window import MainWindow
+        from storage import Lesion
+
+        setup_logging(debug=False)
+        _ = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "p100_20240101"
+            _write_patient(folder)
+            window = MainWindow(Path(tmp))
+            self.assertTrue(window.load_patient(folder, sync=True))
+            window.study.mask[2:4, 2:4, 2:4] = 1
+            window.study.mask[6:8, 6:8, 6:8] = 2
+            window.lesions = [
+                Lesion(1, Box(2, 3, 2, 3, 2, 3), 2, 3, 2, 3, 2, 3, 1.0, 0.4, 8),
+                Lesion(2, Box(6, 7, 6, 7, 6, 7), 6, 7, 6, 7, 6, 7, 1.0, 0.4, 8),
+            ]
+            window._selected = 1
+            window._box = window.lesions[0].box
+            window._fill_table()
+            self.assertIsNotNone(window.table.cellWidget(0, 4))
+            window._remove_lesion(1)
+            self.assertEqual([item.lesion_id for item in window.lesions], [2])
+            self.assertEqual(int(np.count_nonzero(window.study.mask == 1)), 0)
+            self.assertGreater(int(np.count_nonzero(window.study.mask == 2)), 0)
+            self.assertEqual(window._selected, 2)
+            self.assertEqual(window._box.i0, 6)
+            window._set_dirty(False)
+            window.close()
+
     def test_release_and_seed_create_rois_and_mark_unsaved(self) -> None:
         from PySide6.QtWidgets import QApplication
 
@@ -292,9 +345,9 @@ class AppTests(unittest.TestCase):
             self.assertTrue(window._dirty)
             self.assertTrue(window.btn_outline.isChecked())
             self.assertIn("*", window.windowTitle())
-            window._on_box_anchor("coronal", (hot[0] - 2, hot[1], hot[2] - 2), "outside")
+            window._on_box_anchor("coronal", (hot[0], hot[1], hot[2]), "k1")
             window._on_box_drag(
-                "coronal", (hot[0] - 2, hot[1], hot[2] - 2), (hot[0] + 2, hot[1], hot[2] + 2), True
+                "coronal", (hot[0], hot[1], hot[2]), (hot[0], hot[1], hot[2] + 2), True
             )
             self.assertEqual([item.lesion_id for item in window.lesions], [1])
             window.btn_seed.setChecked(True)

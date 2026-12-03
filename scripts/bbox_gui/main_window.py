@@ -178,8 +178,8 @@ class MainWindow(QMainWindow):
         center_l.addWidget(self.box_info)
 
         self._hint = QLabel(
-            "拖框松开后立即按 41% SUVmax 生成轮廓。单击框的内部选中，再拖内部可上下左右微调。"
-            "病灶列表里双击一行，三个断面回到该框和 ROI。改框会重算；笔刷、画笔、多边形改轮廓。"
+            "空白处拖出矩形并松开：新建病灶。点中已有框后，拖内部移动、拖边缘改大小，松开即更新这一个。"
+            "不用点新建或更新。双击列表回到该病灶。"
         )
         self._hint.setWordWrap(True)
         self._hint.setStyleSheet("font-size: 12px; color: #bdbdbd; padding: 2px 6px;")
@@ -232,6 +232,10 @@ class MainWindow(QMainWindow):
             row.addWidget(button)
             button.toggled.connect(lambda on, name=key: on and self._set_mode(name))
         self._mode_buttons["fusion"].setChecked(True)
+        self.chk_pet_gray = QCheckBox("灰度")
+        self.chk_pet_gray.setToolTip("PET 用灰度显示，仍按 SUV 最小和最大映射。融合时 PET 那一层也是灰度。")
+        self.chk_pet_gray.toggled.connect(lambda *_: self._refresh())
+        row.addWidget(self.chk_pet_gray)
         self.chk_cross = QCheckBox("十字")
         self.chk_cross.setChecked(True)
         self.chk_cross.toggled.connect(lambda *_: self._refresh(images=set()))
@@ -311,30 +315,22 @@ class MainWindow(QMainWindow):
         box = QGroupBox("病灶操作")
         layout = QGridLayout(box)
         self._tight(layout)
-        self.btn_new = QPushButton("新建")
-        self.btn_update = QPushButton("更新")
         self.btn_seed = QPushButton("点选")
         self.btn_delete = QPushButton("删除")
         self.btn_clear = QPushButton("清除框")
         self.btn_save = QPushButton("保存")
         self.btn_seed.setCheckable(True)
-        self.btn_new.setToolTip("用当前框新建病灶（41% SUVmax）。拖完框松开也会自动新建。")
-        self.btn_update.setToolTip("用当前框重算选中病灶。拖动已选中的框松开后也会自动重算。")
         self.btn_seed.setToolTip("打开后，在病灶上单击。以该点为种子向外找边界，再按边界内 41% SUVmax 生成 ROI 和边界框。")
         self.btn_delete.setToolTip("删除选中病灶，其他编号不变")
         self.btn_clear.setToolTip("只去掉画面上的框，不删除已有病灶")
-        self.btn_new.clicked.connect(self._new_lesion)
-        self.btn_update.clicked.connect(self._update_lesion)
         self.btn_seed.toggled.connect(self._on_seed_mode)
         self.btn_delete.clicked.connect(self._delete_lesion)
         self.btn_clear.clicked.connect(self._clear_box)
         self.btn_save.clicked.connect(self._save)
-        layout.addWidget(self.btn_new, 0, 0)
-        layout.addWidget(self.btn_update, 0, 1)
-        layout.addWidget(self.btn_seed, 1, 0)
-        layout.addWidget(self.btn_clear, 1, 1)
-        layout.addWidget(self.btn_delete, 2, 0)
-        layout.addWidget(self.btn_save, 2, 1)
+        layout.addWidget(self.btn_seed, 0, 0)
+        layout.addWidget(self.btn_clear, 0, 1)
+        layout.addWidget(self.btn_delete, 1, 0)
+        layout.addWidget(self.btn_save, 1, 1)
         return box
 
     def _edit_box(self) -> QGroupBox:
@@ -382,8 +378,10 @@ class MainWindow(QMainWindow):
         self.btn_outline.setToolTip("在轴位、冠状位和矢状位画出每个病灶的 41% SUVmax 边缘，并标上编号。再按一次关闭。")
         self.btn_outline.toggled.connect(self._on_outline)
         layout.addWidget(self.btn_outline)
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["编号", "CT 的 k", "SUVmax", "体素"])
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["编号", "CT 的 k", "SUVmax", "体素", ""])
+        self.table.horizontalHeader().setStretchLastSection(False)
+        self.table.setColumnWidth(4, 52)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSortingEnabled(False)
@@ -569,6 +567,7 @@ class MainWindow(QMainWindow):
             "suv_min": float(self.suv_min.value()),
             "suv_max": max(float(self.suv_max.value()), float(self.suv_min.value()) + 0.1),
             "fusion": float(self.fusion.value()) / 100.0,
+            "pet_gray": self.chk_pet_gray.isChecked(),
             "selected_label": int(self._selected or 0),
             "outline": self.btn_outline.isChecked(),
             "hide_label": self._hidden_label(),
@@ -620,8 +619,6 @@ class MainWindow(QMainWindow):
     def _update_box_info(self, *, with_suv: bool = True) -> None:
         if self.study is None or self._box is None:
             self.box_info.setText("当前框：无")
-            self.btn_new.setEnabled(False)
-            self.btn_update.setEnabled(False)
             return
         region = self._box.normalized()
         sx, sy, sz = self.study.spacing
@@ -641,8 +638,6 @@ class MainWindow(QMainWindow):
             suv_max = float(finite.max()) if finite.size else 0.0
             text += f"    SUVmax {suv_max:.2f}    41% {FRACTION * max(suv_max, 0):.2f}"
         self.box_info.setText(text)
-        self.btn_new.setEnabled(True)
-        self.btn_update.setEnabled(self._selected is not None)
 
     def _update_status(self) -> None:
         study = self.study
@@ -736,7 +731,8 @@ class MainWindow(QMainWindow):
     def _on_box_anchor(self, _plane: str, _start: tuple, hit: str) -> None:
         self._move_base = self._box.normalized() if self._box is not None else None
         self._resize_edge = ""
-        if self._box_selected and self._move_base is not None and hit != "outside":
+        grabbed = self._box_selected and self._move_base is not None and hit != "outside"
+        if grabbed:
             if hit == "inside":
                 self._box_mode = "move"
             else:
@@ -744,9 +740,10 @@ class MainWindow(QMainWindow):
                 self._resize_edge = hit
             self._box_commit = "update" if self._selected is not None else "new"
             return
+        # 从空白处拉框一律新建。改已有病灶必须抓住它的内部或边缘。
         self._box_mode = "draw"
-        self._gesture_reset = None
-        self._box_commit = "update" if self._box_selected and self._selected is not None else "new"
+        self._gesture_reset = True
+        self._box_commit = "new"
 
     def _on_box_drag(self, plane: str, start: tuple, end: tuple, finished: bool) -> None:
         if self._box_mode == "move" and self._move_base is not None:
@@ -842,7 +839,7 @@ class MainWindow(QMainWindow):
 
     def _update_tool_hint(self) -> None:
         hints = {
-            "box": "拖框松开即生成 41% 轮廓。单击框内部选中，再拖内部上下左右移动，拖边缘改大小。双击列表回到该病灶。",
+            "box": "空白处松开即新建。抓住框的内部或边缘再松开，才更新这一个。",
             "brush": "笔刷：左键涂当前病灶，右键擦除。只改当前这一层。",
             "pen": "画笔：拖动松开后封闭并加入当前病灶。连续单击须点中绿色空心方块。按住 Shift 去掉这块。右键撤销。",
             "polygon": "多边形：拖拽空心方块修改当前层边界，内部不铺颜色。右键撤销。换层后退出。",
@@ -948,9 +945,10 @@ class MainWindow(QMainWindow):
         self._ensure_outline()
         self._fill_table()
         self._refresh()
+        verb = "已新建" if replace_id is None else "已更新"
         self.statusBar().showMessage(
-            f"病灶 {lesion_id}  体素 {lesion.voxel_count}  SUVmax {result.suv_max:.2f}  "
-            f"阈值 {result.threshold:.2f}  ·  边界框和 ROI 已更新，尚未保存"
+            f"{verb}病灶 {lesion_id}  体素 {lesion.voxel_count}  SUVmax {result.suv_max:.2f}  "
+            f"阈值 {result.threshold:.2f}  ·  尚未保存"
         )
 
     def _manual_box_around(self, i: int, j: int, k: int) -> Box:
@@ -1031,18 +1029,39 @@ class MainWindow(QMainWindow):
         )
 
     def _delete_lesion(self) -> None:
-        if self.study is None or self._selected is None:
+        if self._selected is None:
             return
-        answer = QMessageBox.question(self, "删除病灶", f"删除病灶 {self._selected}？其他病灶的编号不变。")
+        self._delete_one(self._selected)
+
+    def _delete_one(self, lesion_id: int) -> None:
+        if self.study is None:
+            return
+        answer = QMessageBox.question(
+            self, "删除病灶", f"删除病灶 {lesion_id} 的 ROI 和边界框？其他病灶的编号不变。"
+        )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        self.study.mask[self.study.mask == self._selected] = 0
-        self.lesions = [item for item in self.lesions if item.lesion_id != self._selected]
-        self._selected = self.lesions[0].lesion_id if self.lesions else None
-        self._box = self.lesions[0].box if self.lesions else None
+        self._remove_lesion(int(lesion_id))
+
+    def _remove_lesion(self, lesion_id: int) -> None:
+        if self.study is None:
+            return
+        lesion_id = int(lesion_id)
+        self.study.mask[self.study.mask == lesion_id] = 0
+        self.lesions = [item for item in self.lesions if item.lesion_id != lesion_id]
+        if self._selected == lesion_id:
+            if self.lesions:
+                self._selected = self.lesions[0].lesion_id
+                self._box = self.lesions[0].box
+                self._box_selected = True
+            else:
+                self._selected = None
+                self._box = None
+                self._box_selected = False
         self._set_dirty(True)
         self._fill_table()
         self._refresh()
+        self.statusBar().showMessage(f"已删除病灶 {lesion_id} 的 ROI 和边界框，尚未保存")
 
     def _save(self) -> bool:
         if self.study is None:
@@ -1079,13 +1098,16 @@ class MainWindow(QMainWindow):
             ]
             for col, value in enumerate(values):
                 self.table.setItem(row, col, QTableWidgetItem(value))
+            button = QPushButton("删除")
+            button.setToolTip("删除这一号的 ROI 和边界框，其他编号不变")
+            button.clicked.connect(lambda _=False, lid=lesion.lesion_id: self._delete_one(lid))
+            self.table.setCellWidget(row, 4, button)
             if lesion.lesion_id == self._selected:
                 selected_row = row
         if selected_row >= 0:
             self.table.selectRow(selected_row)
         self.table.blockSignals(False)
         self.btn_delete.setEnabled(self._selected is not None)
-        self.btn_update.setEnabled(self._selected is not None and self._box is not None)
 
     def _on_lesion_row(self) -> None:
         row = self.table.currentRow()
