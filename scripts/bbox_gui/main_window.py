@@ -60,7 +60,7 @@ from viewer import PlaneView, slice_marks, slice_rgb
 from volume import StudyVolume, load_study
 
 _LOG = get_logger("bbox_gui.ui")
-VERSION = "1.1.2"
+VERSION = "1.1.3"
 
 _STYLE = """
 QWidget {
@@ -1005,6 +1005,8 @@ class MainWindow(QMainWindow):
     def _finish_active_stroke(self):
         if self.study is not None and self.editor._stroke:
             self._apply_edit(self.editor._finish_brush(self.study, self.lesions, self._selected))
+        if self.study is not None and self.editor._poly_undo:
+            self._apply_edit(self.editor.finish_polygon(self.study, self.lesions, self._selected))
 
     def _undo_edit(self) -> None:
         if self.study is None:
@@ -1054,6 +1056,17 @@ class MainWindow(QMainWindow):
     def _commit_box(self, replace_id: int | None, prepared: SegmentResult | None = None) -> None:
         if self.study is None or self._box is None:
             return
+        previous = next((item for item in self.lesions if item.lesion_id == replace_id), None)
+        if previous is not None and previous.method == "manual" and previous.voxel_count > 0:
+            answer = QMessageBox.question(
+                self, "重新计算病灶", "该病灶包含手工修改。调整框将按41% SUVmax重新分割，并替换手工mask。是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                self._box = previous.box
+                self._refresh()
+                return
         result = prepared if prepared is not None else segment_suv41(self.study.pet, self._box)
         if result.voxel_count <= 0:
             _LOG.warning("41%% 分割没有体素，患者 %s", self.study.patient_id)
@@ -1211,6 +1224,9 @@ class MainWindow(QMainWindow):
     def _remove_lesion(self, lesion_id: int) -> None:
         if self.study is None:
             return
+        self._finish_active_stroke()
+        self.editor.clear_pen()
+        self.editor.clear_polygon()
         lesion_id = int(lesion_id)
         self.editor._push(self.study, self.lesions, self._selected)
         self.study.mask[self.study.mask == lesion_id] = 0

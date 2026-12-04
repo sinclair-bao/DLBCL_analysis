@@ -24,7 +24,7 @@ if process.returncode or not report.is_file() or not json.loads(report.read_text
     raise SystemExit('Packaged EXE smoke test failed. Inspect dist/smoke-report.json.')
 release = root / 'release'
 release.mkdir(exist_ok=True)
-package = release / 'DLBCL_BBox_1.1.2_Windows_x64.zip'
+package = release / 'DLBCL_BBox_1.1.3_Windows_x64.zip'
 notices = root / 'dist' / 'THIRD_PARTY_LICENSES'
 notices.mkdir(exist_ok=True)
 # Include installed distribution license/notice files alongside the EXE.

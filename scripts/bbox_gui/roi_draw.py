@@ -179,7 +179,8 @@ def contours_from_label(
     region = label_on_slice(mask, plane, i, j, k, label)
     if not np.any(region):
         return []
-    raw = find_contours(region.astype(np.float64), 0.5)
+    # Padding closes contours touching image borders, including a full slice.
+    raw = [contour - 1.0 for contour in find_contours(np.pad(region.astype(np.float64), 1), 0.5)]
     if not raw:
         return []
     kept: list[np.ndarray] = []
@@ -189,7 +190,7 @@ def contours_from_label(
         # find_contours 给出 (行, 列)，锚点按画面 (列, 行) 存放。
         # 内孔的绕向与外壳相反，两条都保留，填充时孔洞才不会被涂上。
         pts = np.column_stack([contour[:, 1], contour[:, 0]])
-        if abs(_shoelace(pts)) < 4.0:
+        if abs(_shoelace(pts)) < 0.25:
             continue
         simple = simplify_closed(pts, epsilon=epsilon, max_points=max_points)
         if len(simple) >= 3:

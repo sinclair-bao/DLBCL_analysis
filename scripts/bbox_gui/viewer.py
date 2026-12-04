@@ -731,9 +731,10 @@ class PlaneView(QWidget):
 
     def _on_drag(self, start, pos, button: str = "left") -> None:
         if self._edit_tool != "box":
-            phase = "start" if self._drag_start is None else "move"
-            self._drag_start = self._voxel(start)
-            self._emit_tool(pos, phase, button)
+            if self._drag_start is None:
+                self._drag_start = self._voxel(start)
+                self._emit_tool(start, "start", button)
+            self._emit_tool(pos, "move", button)
             return
         if button != "left":
             return

@@ -53,6 +53,8 @@ class SliceEditor:
         self.pen_ijk = (0, 0, 0)
         self.pen_placing = False
         self._ignore_until = 0.0
+        self._ignored_click = None
+        self._last_brush_point = None
         self.poly_paths: list[np.ndarray] = []
         self.poly_plane = "axial"
         self.poly_ijk = (0, 0, 0)
@@ -70,6 +72,9 @@ class SliceEditor:
         self.clear_pen()
         self.clear_polygon()
         self._stroke = False
+        self._ignore_until = 0.0
+        self._ignored_click = None
+        self._last_brush_point = None
 
     def clear_pen(self) -> None:
         self.pen_points = []
@@ -139,6 +144,8 @@ class SliceEditor:
         self._poly_drag = None
         self._poly_base = None
         self._poly_undo = False
+        if had_pen:
+            return EditResult(lesions, selected, changed=True, message="已取消未闭合画笔，已完成的修改保留")
         if not self.undo_stack:
             return EditResult(
                 lesions, selected, changed=had_pen,
@@ -151,7 +158,7 @@ class SliceEditor:
     def _brush(
         self, study, lesions, selected, ijk, plane, col, row, phase, erase, radius
     ) -> EditResult:
-        if phase == "click" and time.monotonic() < self._ignore_until:
+        if phase == "click" and self._duplicate_click(plane, col, row, ijk, erase):
             return EditResult(lesions, selected)
         if not selected:
             return EditResult(lesions, selected, message="请先在表格中选中要修改的病灶")
@@ -160,25 +167,41 @@ class SliceEditor:
             self._push(study, lesions, selected)
             self._stroke = True
             self._stroke_erase = erase
+            self._last_brush_point = None
         if phase == "finish":
             self._ignore_until = time.monotonic() + 0.25
+            self._ignored_click = (plane, float(col), float(row), ijk, self.tool, bool(erase))
             if self._stroke:
                 label = 0 if erase else int(selected or 0)
-                _paint_selected(study.mask, plane, i, j, k, col, row, radius, label, int(selected or 0))
+                self._paint_brush(study.mask, plane, i, j, k, col, row, radius, label, int(selected or 0))
             return self._finish_brush(study, lesions, selected)
         if not self._stroke:
             return EditResult(lesions, selected)
         label = 0 if erase else int(selected)
-        _paint_selected(study.mask, plane, i, j, k, col, row, radius, label, int(selected or 0))
+        self._paint_brush(study.mask, plane, i, j, k, col, row, radius, label, int(selected or 0))
         if phase == "click":
             return self._finish_brush(study, lesions, selected)
         return EditResult(lesions, selected, dirty=True, changed=True)
 
+    def _duplicate_click(self, plane, col, row, ijk, action):
+        if time.monotonic() >= self._ignore_until or self._ignored_click is None:
+            return False
+        p, x, y, old, tool, previous_action = self._ignored_click
+        return tool == self.tool and previous_action == bool(action) and p == plane and self._same(plane, old, ijk) and float(np.hypot(x-col,y-row)) < 0.5
+
+    def _paint_brush(self, mask, plane, i, j, k, col, row, radius, label, selected):
+        start = self._last_brush_point or (col, row)
+        steps = max(1, int(np.ceil(max(abs(col-start[0]),abs(row-start[1])) * 2)))
+        for t in np.linspace(0,1,steps+1):
+            x,y = start[0]+t*(col-start[0]), start[1]+t*(row-start[1])
+            _paint_selected(mask,plane,i,j,k,x,y,radius,label,selected)
+        self._last_brush_point = (col,row)
+
     def _finish_brush(self, study, lesions, selected) -> EditResult:
         if not self._stroke:
             return EditResult(lesions, selected)
-        erase = self._stroke_erase
         self._stroke = False
+        self._last_brush_point = None
         if not self.undo_stack or np.array_equal(study.mask, self.undo_stack[-1].mask):
             if self.undo_stack:
                 self.undo_stack.pop()
@@ -192,7 +215,7 @@ class SliceEditor:
         if not selected:
             return EditResult(lesions, selected, message="请先在表格中选中要修改的病灶")
         if phase == "click":
-            if time.monotonic() < self._ignore_until:
+            if self._duplicate_click(plane, col, row, ijk, subtract):
                 return EditResult(lesions, selected)
             if (
                 len(self.pen_points) >= 3
@@ -228,6 +251,7 @@ class SliceEditor:
             return EditResult(lesions, selected, changed=True)
         if phase == "finish":
             self._ignore_until = time.monotonic() + 0.25
+            self._ignored_click = (plane, float(col), float(row), ijk, self.tool, bool(subtract))
             if self.pen_placing:
                 return EditResult(lesions, selected, changed=True)
             if len(self.pen_points) >= 3 and plane == self.pen_plane and self.same_pen_slice(ijk):
@@ -291,6 +315,17 @@ class SliceEditor:
             lesions, selected = _sync(study, lesions, selected)
             return EditResult(lesions, selected, dirty=True, changed=True)
         return EditResult(lesions, selected)
+
+    def finish_polygon(self, study, lesions, selected):
+        if not self._poly_undo:
+            return EditResult(lesions, selected)
+        if not self._poly_moved:
+            return self._cancel_poly_drag(study, lesions, selected)
+        self._poly_drag = None
+        self._poly_base = None
+        self._poly_undo = False
+        lesions, selected = _sync(study, lesions, selected)
+        return EditResult(lesions, selected, dirty=True, changed=True)
 
     def _cancel_poly_drag(self, study, lesions, selected) -> EditResult:
         if self._poly_undo and self.undo_stack:
