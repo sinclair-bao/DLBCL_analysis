@@ -248,7 +248,7 @@ class PlaneView(QWidget):
         self._region: Box | None = None
         self._hits: list[tuple[int, Box]] = []
         self.graphics = pg.GraphicsLayoutWidget()
-        self.graphics.setBackground("#101010")
+        self.graphics.setBackground("#0c1015")
         self.box = NavViewBox()
         self.graphics.addItem(self.box)
         self.image = DrawImage()
@@ -280,9 +280,11 @@ class PlaneView(QWidget):
         self.slider.setRange(0, 0)
         self.slider.valueChanged.connect(self._on_slider)
         self.caption = QLabel(title)
+        self.caption.setStyleSheet("color: #aebed0; font-weight: 600; padding: 5px; background: #1b2530; border-radius: 4px;")
         self.caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(7)
         layout.addWidget(self.caption)
         layout.addWidget(self.graphics, 1)
         row = QWidget()
@@ -290,6 +292,8 @@ class PlaneView(QWidget):
         labels.setContentsMargins(8, 0, 8, 0)
         left = QLabel(left_mark)
         right = QLabel(right_mark)
+        for mark in (left, right):
+            mark.setStyleSheet("color: #788da3; font-size: 11px; font-weight: 600;")
         right.setAlignment(Qt.AlignmentFlag.AlignRight)
         labels.addWidget(left)
         labels.addStretch(1)

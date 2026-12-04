@@ -70,7 +70,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="在原始 CT 上框选病灶并按 41% SUVmax 生成 mask")
     parser.add_argument("--data", type=Path, default=DEFAULT_DATA, help="image_for_finetune 目录")
     parser.add_argument("--debug", action="store_true", help="打开调试记录和调试面板")
+    parser.add_argument("--self-test", action="store_true", help="Run the release smoke test on synthetic data")
+    parser.add_argument("--smoke-report", default="smoke-report.json", help="Release smoke report path")
     args = parser.parse_args(argv)
+    if args.self_test:
+        from release_smoke import run_smoke
+        return run_smoke(args.smoke_report)
     setup_logging(debug=args.debug)
 
     from PySide6.QtWidgets import QApplication

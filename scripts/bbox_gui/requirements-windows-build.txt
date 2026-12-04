@@ -1,0 +1,8 @@
+# Python 3.11 x64; direct runtime versions match the verified workstation.
+PySide6==6.11.1
+pyqtgraph==0.14.0
+numpy==2.3.1
+nibabel==5.4.2
+scipy==1.17.1
+scikit-image==0.26.0
+pyinstaller==6.22.3

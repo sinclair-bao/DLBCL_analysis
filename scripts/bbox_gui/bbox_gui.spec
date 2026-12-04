@@ -3,7 +3,7 @@
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
-datas = collect_data_files("nibabel") + collect_data_files("skimage")
+datas = collect_data_files("nibabel") + collect_data_files("skimage") + [("assets", "assets")]
 hidden = collect_submodules("nibabel") + collect_submodules("skimage") + [
     "scipy.ndimage",
     "scipy.ndimage._ni_label",

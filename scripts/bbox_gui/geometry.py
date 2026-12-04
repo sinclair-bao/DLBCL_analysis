@@ -81,7 +81,7 @@ def map_index(
     """把一个体素编号从 ornt 的输入网格映到输出网格。ornt 与 nibabel.apply_orientation 相同。"""
     out = [0, 0, 0]
     table = np.asarray(ornt, dtype=int)
-    for out_ax, (in_ax, direction) in enumerate(table):
+    for in_ax, (out_ax, direction) in enumerate(table):
         src = int(index[int(in_ax)])
         if int(direction) < 0:
             src = int(src_shape[int(in_ax)]) - 1 - src

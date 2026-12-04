@@ -1,0 +1,72 @@
+DLBCL BBox 1.1.1 Windows 打包发布步骤
+
+目标：Windows 10/11 x64。最终使用者无需安装Python、Conda、CUDA或Python库。
+构建产物为一个exe，加说明文档后压缩为发布ZIP。使用者解压并双击exe即可。
+当前包是构建源文件包，不是已经生成的exe。
+
+方式一（推荐，自己电脑也不用安装构建软件）：GitHub Actions
+
+1. 下载并解压本构建包。
+2. 在GitHub创建一个您自己的私有代码仓库。
+3. 把解压后的 bbox_gui 文件夹上传到仓库根目录。
+   根目录下应能看到 bbox_gui/app.py，而不是多套一层解压文件夹。
+4. 在仓库点 Add file → Create new file，文件名填写：
+   .github/workflows/windows-exe.yml
+   将本包同名文件的完整内容粘贴进去，提交到默认分支。
+   如您已用Git上传整个解压目录，且.github/workflows/windows-exe.yml已经在仓库中，则无需重复。
+5. 打开仓库 Actions → Build Windows EXE → Run workflow。
+6. 构建会在Windows环境中自动安装依赖、运行测试、生成单文件exe，
+   再运行打包后exe的模拟患者加载/分割/保存重载自检。
+7. 成功后，在该次运行页面底部 Artifacts 下载：
+   DLBCL_BBox_1.1.1_Windows_x64
+8. 解压下载的Artifact，里面的 DLBCL_BBox_1.1.1_Windows_x64.zip 就是待验收发布包。
+   Artifacts下载通常还有一层ZIP，请解压到能看到DLBCL_BBox.exe。
+9. 先在目标Windows电脑验收，确认后将该发布ZIP发给使用者。
+
+包中只有程序和模拟测试，没有患者数据。工作流仅按Run workflow手动启动，不自动创建公开Release。
+官方参考：
+https://github.com/actions/setup-python
+https://github.com/actions/upload-artifact
+
+方式二（有一台Windows构建电脑）：本地双击构建
+
+1. 仅在构建电脑上安装Python 3.11的64位版本，包含Python Launcher（py命令）。
+   使用者电脑无需做这一步。
+2. 完整解压构建包到可写文件夹。
+3. 打开bbox_gui文件夹，双击build_windows.bat。首次构建需要联网下载依赖。
+4. 脚本会创建独立.build-venv环境，不需要手动安装每个库，也不需要C/C++编译器。
+5. 等待显示SUCCESS。发布包位置：
+   bbox_gui/release/DLBCL_BBox_1.1.1_Windows_x64.zip
+6. 如果构建失败，窗口保留错误；不要把未通过自检的dist exe作为正式发布版。
+
+发布给使用者的内容
+
+DLBCL_BBox_1.1.1_Windows_x64.zip
+  DLBCL_BBox.exe
+  使用说明.txt
+  操作手册.md
+  构建自检结果.json
+  SHA256.txt
+  THIRD_PARTY_LICENSES/...
+
+仅双击exe即可运行。单文件版在启动时自动解包内置运行库，因此首次启动可能较慢；不会让使用者安装Python。
+正常勾画不需要联网。exe和患者影像分开存放；打开软件后通过“文件 → 打开数据目录”选到患者根目录。
+每例必须有CT.nii.gz和PET_SUVbw.nii.gz；输出仍在患者mask目录，数据目录应可写。
+
+Windows发布前验收
+
+在未安装Python的目标电脑上，确认能启动并显示图标/箭头；选择包含中文/空格路径的数据目录；打开PET/CT；
+新建两个病灶并手绘修改；保存后退出重开；核对mask几何、标签和病灶框；检查未保存退出提示。
+构建自检是自动化检查，不能替代真实Windows电脑的最终交互验收和真实病灶复核。
+
+当前验证状态
+
+已锁定与工作站验证一致的6项直接运行依赖版本，使用Python3.11 x64和PyInstaller6.22.3。
+新增的发布自检在Linux源代码环境运行通过；原有40项回归也通过。
+Windows wheel可用性已核对。尚未执行本包的Windows构建，尚未生成或验收Windows exe。
+Windows工作流只会在源码测试与实际冻结exe自检都通过后生成发布ZIP。
+
+PyInstaller官方说明（自带解释器与依赖；Windows产物需在Windows构建）：
+https://pyinstaller.org/en/stable/operating-mode.html
+
+仓库路径说明：本文独立构建包中的bbox_gui目录，在DLBCL仓库内对应scripts/bbox_gui。仓库附带的GitHub工作流已适配此路径。

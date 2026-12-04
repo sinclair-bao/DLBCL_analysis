@@ -12,11 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-_GUI = Path(__file__).resolve().parents[1] / "gui"
-if str(_GUI) not in sys.path:
-    sys.path.insert(0, str(_GUI))
-
-from mask_ops import paint_disk, promote_new_islands  # noqa: E402
+from mask_ops import paint_disk  # noqa: E402
 from roi_draw import (  # noqa: E402
     apply_closed_paths,
     contours_from_label,
@@ -157,7 +153,7 @@ class SliceEditor:
     ) -> EditResult:
         if phase == "click" and time.monotonic() < self._ignore_until:
             return EditResult(lesions, selected)
-        if not erase and not selected:
+        if not selected:
             return EditResult(lesions, selected, message="请先在表格中选中要修改的病灶")
         i, j, k = ijk
         if phase in ("start", "click") and not self._stroke:
@@ -168,12 +164,12 @@ class SliceEditor:
             self._ignore_until = time.monotonic() + 0.25
             if self._stroke:
                 label = 0 if erase else int(selected or 0)
-                paint_disk(study.mask, plane, i, j, k, col, row, radius, label)
+                _paint_selected(study.mask, plane, i, j, k, col, row, radius, label, int(selected or 0))
             return self._finish_brush(study, lesions, selected)
         if not self._stroke:
             return EditResult(lesions, selected)
         label = 0 if erase else int(selected)
-        paint_disk(study.mask, plane, i, j, k, col, row, radius, label)
+        _paint_selected(study.mask, plane, i, j, k, col, row, radius, label, int(selected or 0))
         if phase == "click":
             return self._finish_brush(study, lesions, selected)
         return EditResult(lesions, selected, dirty=True, changed=True)
@@ -187,8 +183,6 @@ class SliceEditor:
             if self.undo_stack:
                 self.undo_stack.pop()
             return EditResult(lesions, selected)
-        if not erase:
-            promote_new_islands(study.mask, self.undo_stack[-1].mask)
         lesions, selected = _sync(study, lesions, selected)
         return EditResult(lesions, selected, dirty=True, changed=True)
 
@@ -253,11 +247,10 @@ class SliceEditor:
             study.mask, plane, ijk[0], ijk[1], ijk[2], [points],
             label=int(selected), subtract=subtract,
         )
-        if changed <= 0:
+        _protect_other_labels(study.mask, self.undo_stack[-1].mask, int(selected))
+        if np.array_equal(study.mask, self.undo_stack[-1].mask):
             self.undo_stack.pop()
             return EditResult(lesions, selected, changed=True, message="这个封闭区域没有改变当前病灶")
-        if not subtract:
-            promote_new_islands(study.mask, self.undo_stack[-1].mask)
         lesions, selected = _sync(study, lesions, selected)
         return EditResult(lesions, selected, dirty=True, changed=True)
 
@@ -321,10 +314,13 @@ class SliceEditor:
         study.mask = self._poly_base.copy()
         i, j, k = self.poly_ijk
         replace_slice_with_paths(study.mask, self.poly_plane, i, j, k, paths, self.poly_label)
+        _protect_other_labels(study.mask, self._poly_base, self.poly_label)
 
     def _push(self, study: StudyVolume, lesions: list[Lesion], selected: int | None) -> None:
         self.undo_stack.append(_Snap(study.mask.copy(), copy.deepcopy(lesions), selected))
-        if len(self.undo_stack) > 20:
+        while len(self.undo_stack) > 1 and (
+            len(self.undo_stack) > 20 or sum(s.mask.nbytes for s in self.undo_stack) > 256 * 1024 * 1024
+        ):
             self.undo_stack.pop(0)
 
     @staticmethod
@@ -340,28 +336,42 @@ def _hits(start: tuple[float, float], col: float, row: float, tolerance: float) 
     return float(np.hypot(start[0] - col, start[1] - row)) <= float(np.clip(tolerance, 1.5, 4.0))
 
 
+def _protect_other_labels(current, previous, selected):
+    other = (previous != 0) & (previous != selected)
+    current[other] = previous[other]
+
+
+def _paint_selected(mask, plane, i, j, k, col, row, radius, label, selected):
+    # Draw on a slice-sized candidate and copy back only selected/background voxels.
+    if plane == "axial":
+        sl = mask[:, :, k]
+    elif plane == "coronal":
+        sl = mask[:, j, :]
+    else:
+        sl = mask[i, :, :]
+    previous = sl.copy()
+    paint_disk(mask, plane, i, j, k, col, row, radius, label)
+    allowed = previous == selected if label == 0 else ((previous == 0) | (previous == selected))
+    sl[~allowed] = previous[~allowed]
+
+
 def _sync(study: StudyVolume, lesions: list[Lesion], selected: int | None) -> tuple[list[Lesion], int | None]:
-    old = {item.lesion_id: item for item in lesions}
-    labels = [int(v) for v in np.unique(study.mask) if int(v) > 0]
-    out: list[Lesion] = []
-    for lid in labels:
-        values = study.pet[study.mask == lid]
-        values = values[np.isfinite(values)]
-        suv = float(values.max()) if values.size else 0.0
-        count = int(np.count_nonzero(study.mask == lid))
-        if lid in old:
-            item = old[lid]
-            item.suv_max = suv
-            item.voxel_count = count
-            out.append(item)
+    # Retain intentionally empty lesions, and update the edited lesion's final bounds.
+    out = []
+    for item in lesions:
+        idx = np.argwhere(study.mask == item.lesion_id)
+        count = len(idx)
+        if item.lesion_id == selected:
+            box = item.box
+            if count:
+                lo, hi = idx.min(axis=0), idx.max(axis=0)
+                box = Box(int(lo[0]), int(hi[0]), int(lo[1]), int(hi[1]), int(lo[2]), int(hi[2]))
+            values = study.pet[study.mask == item.lesion_id]
+            values = values[np.isfinite(values)]
+            suv = float(values.max()) if values.size else 0.0
+            item = lesion_from_box(study, item.lesion_id, box, suv, 0.0, count)
+            item.method = "manual"
         else:
-            idx = np.argwhere(study.mask == lid)
-            lo = idx.min(axis=0)
-            hi = idx.max(axis=0)
-            box = Box(int(lo[0]), int(hi[0]), int(lo[1]), int(hi[1]), int(lo[2]), int(hi[2]))
-            out.append(lesion_from_box(study, lid, box, suv, 0.41 * suv if suv > 0 else 0.0, count))
-    out.sort(key=lambda item: item.lesion_id)
-    ids = {item.lesion_id for item in out}
-    if selected not in ids:
-        selected = out[0].lesion_id if out else None
-    return out, selected
+            item.voxel_count = count
+        out.append(item)
+    return sorted(out, key=lambda item: item.lesion_id), selected

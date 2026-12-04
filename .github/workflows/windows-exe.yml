@@ -1,0 +1,39 @@
+name: Build Windows EXE
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Build, test and package
+        shell: cmd
+        working-directory: scripts/bbox_gui
+        env:
+          CI: 'true'
+        run: call build_windows.bat
+      - name: Downloadable portable release
+        uses: actions/upload-artifact@v7
+        with:
+          name: DLBCL_BBox_1.1.1_Windows_x64
+          path: scripts/bbox_gui/release/*.zip
+          if-no-files-found: error
+      - name: Build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Windows-build-diagnostics
+          path: |
+            scripts/bbox_gui/dist/smoke-report.json
+            scripts/bbox_gui/dist/build-dependencies.txt
+            scripts/bbox_gui/build/DLBCL_BBox/warn-DLBCL_BBox.txt
+          if-no-files-found: ignore

@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QGridLayout,
     QGroupBox,
+    QHeaderView,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QSlider,
+    QScrollArea,
     QSpinBox,
     QSplitter,
     QStatusBar,
@@ -44,6 +46,7 @@ from geometry import Box, map_index
 from logging_setup import get_logger, log_file
 from segment import FRACTION, SegmentResult, segment_from_seed, segment_suv41, self_check
 from storage import (
+    allocate_lesion_id, owns_lock, remember_lesion_ids,
     acquire_lock,
     has_saved_mask,
     lesion_from_box,
@@ -57,22 +60,77 @@ from viewer import PlaneView, slice_marks, slice_rgb
 from volume import StudyVolume, load_study
 
 _LOG = get_logger("bbox_gui.ui")
-VERSION = "1.0.0"
+VERSION = "1.1.1"
 
 _STYLE = """
-QMainWindow, QWidget { background: #161616; color: #e8e8e8; }
-QTreeWidget, QTableWidget, QPlainTextEdit { background: #1e1e1e; border: 1px solid #333; }
-QGroupBox { border: 1px solid #3a3a3a; margin-top: 8px; padding: 4px 6px 6px 6px; font-size: 12px; }
-QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 3px; color: #b8d4ff; }
-QPushButton { background: #2b4c7e; border: none; padding: 2px 6px; border-radius: 2px; font-size: 12px; }
-QPushButton:hover { background: #3a64a8; }
-QPushButton:disabled { background: #333; color: #777; }
-QComboBox, QDoubleSpinBox, QSpinBox { background: #222; border: 1px solid #444; padding: 0 4px; min-height: 20px; max-height: 22px; }
-QHeaderView::section { background: #2a2a2a; color: #ddd; padding: 4px; border: 0; }
-QStatusBar { background: #111; color: #ddd; }
-QMenuBar { background: #1a1a1a; color: #ddd; }
-QMenuBar::item:selected { background: #2b4c7e; }
-QRadioButton { spacing: 6px; }
+QWidget {
+    background: #151b23; color: #dce3eb;
+    font-family: "Noto Sans CJK SC", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+    font-size: 12px;
+}
+QWidget#patientPanel, QWidget#controlPanel { background: #19212b; }
+QLabel { background: transparent; }
+QLabel#panelTitle { color: #f0f4f8; font-size: 14px; font-weight: 600; padding: 2px 0 6px 0; }
+QLabel#boxInfo { background: #1c2632; color: #bacbdb; border: 1px solid #2a3949; border-radius: 5px; padding: 7px 10px; }
+QLabel#helpHint { color: #8998a9; padding: 6px 10px; font-size: 11px; }
+QLabel#toolHint { color: #96a6b8; font-size: 11px; }
+QGroupBox { background: #1c2530; border: 1px solid #2c3949; border-radius: 7px; margin-top: 10px; padding: 8px 6px 6px 6px; }
+QGroupBox::title { subcontrol-origin: margin; left: 11px; padding: 0 5px; color: #bdcddd; font-weight: 600; }
+QTreeWidget, QTableWidget, QPlainTextEdit { background: #151d27; alternate-background-color: #19232e; border: 1px solid #2c3949; border-radius: 5px; selection-background-color: #294761; selection-color: #f0f6fc; outline: none; }
+QTreeWidget::item { min-height: 33px; padding: 1px 5px; border: 0; }
+QTreeWidget::item:hover, QTableWidget::item:hover { background: #223348; }
+QTreeWidget::item:selected, QTableWidget::item:selected { background: #294761; color: #f0f6fc; }
+QTableWidget { gridline-color: #243141; font-size: 11px; }
+QTableWidget::item { padding: 3px; }
+QHeaderView::section { background: #202c39; color: #9eb0c3; padding: 7px 5px; border: 0; border-bottom: 1px solid #304154; font-weight: 500; font-size: 11px; }
+QTableCornerButton::section { background: #202c39; border: 0; }
+QPushButton { background: #273546; color: #d6e1eb; border: 1px solid #384b60; border-radius: 5px; min-height: 25px; padding: 2px 8px; }
+QPushButton:hover { background: #31465c; border-color: #607e9c; }
+QPushButton:pressed { background: #1f3043; }
+QPushButton:checked { background: #2c4e69; border: 1px solid #7799b8; color: #f2f7fb; }
+QPushButton:disabled { background: #202a35; color: #627184; border-color: #2b3847; }
+QPushButton#saveButton { background: #3c6686; border-color: #628ba9; color: #ffffff; font-weight: 600; }
+QPushButton#saveButton:hover { background: #4b7b9d; }
+QPushButton#saveButton:pressed { background: #315671; }
+QPushButton#saveButton:disabled { background: #243544; color: #6d8193; border-color: #33485b; }
+QPushButton[danger="true"] { color: #d3a3a8; background: #302a33; border-color: #50404b; }
+QPushButton[danger="true"]:hover { color: #f2c2c5; background: #50333f; border-color: #8d5d68; }
+QPushButton[danger="true"]:disabled { color: #70626c; background: #252731; border-color: #323541; }
+QComboBox, QDoubleSpinBox, QSpinBox { background: #131c26; color: #dce6ef; border: 1px solid #36495d; border-radius: 4px; padding: 1px 4px; min-height: 24px; selection-background-color: #3e6487; }
+QDoubleSpinBox:focus, QSpinBox:focus { border-color: #81a5c6; }
+QAbstractSpinBox::up-button, QAbstractSpinBox::down-button { width: 14px; border: 0; background: #273748; }
+QDoubleSpinBox::up-arrow, QSpinBox::up-arrow { image: url("__ASSETS__/up.svg"); width: 10px; height: 10px; }
+QDoubleSpinBox::down-arrow, QSpinBox::down-arrow { image: url("__ASSETS__/down.svg"); width: 10px; height: 10px; }
+QScrollArea { border: 0; background: #19212b; }
+QSlider { background: transparent; }
+QSlider::groove:horizontal { height: 3px; background: #344352; border-radius: 1px; }
+QSlider::sub-page:horizontal { background: #658aa9; border-radius: 1px; }
+QSlider::handle:horizontal { width: 10px; margin: -4px 0; border-radius: 5px; background: #b4c9db; }
+QSlider::handle:horizontal:hover { background: #e0edf6; }
+QRadioButton, QCheckBox { background: transparent; spacing: 5px; color: #b8c7d7; min-height: 23px; }
+QRadioButton:checked, QCheckBox:checked { color: #f0f5fa; }
+QRadioButton::indicator { width: 12px; height: 12px; border-radius: 7px; border: 1px solid #71869d; background: #17212c; }
+QRadioButton::indicator:checked { border: 3px solid #8baeca; background: #3e607c; width: 8px; height: 8px; }
+QCheckBox::indicator { width: 12px; height: 12px; border: 1px solid #71869d; border-radius: 3px; background: #17212c; }
+QCheckBox::indicator:checked { image: url("__ASSETS__/check.svg"); background: #8baeca; border-color: #a7c0d5; }
+QSplitter::handle { background: #10171f; width: 5px; }
+QSplitter::handle:hover { background: #3a536b; }
+QStatusBar { background: #10171f; color: #8fa2b6; border-top: 1px solid #2a3745; padding: 3px 5px; font-size: 11px; }
+QStatusBar::item { border: 0; }
+QMenuBar { background: #19212b; color: #acbbca; padding: 3px; border-bottom: 1px solid #2b3847; }
+QMenuBar::item { padding: 4px 10px; background: transparent; }
+QMenuBar::item:selected { background: #2a4056; color: #f1f5fa; border-radius: 3px; }
+QMenu { background: #202c39; border: 1px solid #42566c; padding: 5px; }
+QMenu::item { padding: 7px 24px 7px 14px; }
+QMenu::item:selected { background: #34516c; }
+QMenu::separator { height: 1px; background: #3b4c5e; margin: 5px; }
+QScrollBar:vertical { width: 8px; background: #151d27; margin: 0; }
+QScrollBar::handle:vertical { background: #42566b; border-radius: 3px; min-height: 28px; }
+QScrollBar:horizontal { height: 8px; background: #151d27; margin: 0; }
+QScrollBar::handle:horizontal { background: #42566b; border-radius: 3px; min-width: 28px; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: none; }
+QToolTip { background: #263748; color: #e2ebf3; border: 1px solid #58728b; padding: 6px; }
 """
 
 
@@ -99,7 +157,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"病灶框选 {VERSION}")
         self.resize(1500, 900)
-        self.setStyleSheet(_STYLE)
+        self.setStyleSheet(_STYLE.replace("__ASSETS__", (Path(__file__).resolve().parent / "assets").as_posix()))
         self.data_root = Path(data_root)
         self.debug = debug
         self.study: StudyVolume | None = None
@@ -112,6 +170,8 @@ class MainWindow(QMainWindow):
         self._resize_edge = ""
         self._selected: int | None = None
         self._dirty = False
+        self._pending_folder = None
+        self._annotation_error = None
         self._gesture_reset: bool | None = None
         self._ijk = (0, 0, 0)
         self._fit_needed = False
@@ -136,14 +196,23 @@ class MainWindow(QMainWindow):
     def _build_ui(self) -> None:
         self.browser = QTreeWidget()
         self.browser.setHeaderLabels(["患者 / 检查", "状态"])
-        self.browser.setColumnWidth(0, 170)
+        self.browser.setColumnWidth(0, 145)
+        self.browser.setRootIsDecorated(False)
+        self.browser.setAlternatingRowColors(True)
+        self.browser.header().setStretchLastSection(False)
+        self.browser.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.browser.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.browser.setSortingEnabled(False)
         self.browser.header().setSectionsClickable(False)
         self.browser.itemSelectionChanged.connect(self._on_patient_selected)
         left = QWidget()
+        left.setObjectName("patientPanel")
+        left.setMinimumWidth(210)
         left_l = QVBoxLayout(left)
-        left_l.setContentsMargins(6, 6, 6, 6)
-        left_l.addWidget(QLabel("患者"))
+        left_l.setContentsMargins(10, 12, 10, 10)
+        title = QLabel("病例列表")
+        title.setObjectName("panelTitle")
+        left_l.addWidget(title)
         left_l.addWidget(self.browser, 1)
 
         self.axial = PlaneView("axial", "轴位", "R", "L")
@@ -163,17 +232,15 @@ class MainWindow(QMainWindow):
         views = QWidget()
         views_l = QHBoxLayout(views)
         views_l.setContentsMargins(0, 0, 0, 0)
-        views_l.setSpacing(2)
+        views_l.setSpacing(5)
         for view in self.views:
             views_l.addWidget(view, 1)
         self.box_info = QLabel("当前框：无")
-        self.box_info.setStyleSheet(
-            "background: #1c1c1c; color: #ffd24a; padding: 2px 8px; font-size: 12px;"
-        )
+        self.box_info.setObjectName("boxInfo")
         center = QWidget()
         center_l = QVBoxLayout(center)
-        center_l.setContentsMargins(0, 0, 0, 0)
-        center_l.setSpacing(0)
+        center_l.setContentsMargins(5, 8, 5, 0)
+        center_l.setSpacing(7)
         center_l.addWidget(views, 1)
         center_l.addWidget(self.box_info)
 
@@ -182,24 +249,32 @@ class MainWindow(QMainWindow):
             "不用点新建或更新。双击列表回到该病灶。"
         )
         self._hint.setWordWrap(True)
-        self._hint.setStyleSheet("font-size: 12px; color: #bdbdbd; padding: 2px 6px;")
+        self._hint.setObjectName("helpHint")
 
         right = QWidget()
+        right.setObjectName("controlPanel")
+        right.setMinimumWidth(310)
         right_l = QVBoxLayout(right)
-        right_l.setContentsMargins(4, 4, 4, 4)
-        right_l.setSpacing(2)
+        right_l.setContentsMargins(9, 3, 9, 5)
+        right_l.setSpacing(5)
         right_l.addWidget(self._display_box())
         right_l.addWidget(self._window_box())
         right_l.addWidget(self._action_box())
         right_l.addWidget(self._edit_box())
         right_l.addWidget(self._lesion_box(), 1)
 
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        right_scroll.setMinimumWidth(326)
+        right_scroll.setWidget(right)
         split = QSplitter()
         split.addWidget(left)
         split.addWidget(center)
-        split.addWidget(right)
+        split.addWidget(right_scroll)
         split.setStretchFactor(1, 1)
-        split.setSizes([200, 1080, 250])
+        split.setChildrenCollapsible(False)
+        split.setSizes([225, 955, 320])
         wrap = QWidget()
         wrap_l = QVBoxLayout(wrap)
         wrap_l.setContentsMargins(0, 0, 0, 0)
@@ -214,8 +289,8 @@ class MainWindow(QMainWindow):
         wrap_l.addWidget(self._debug_box)
 
     def _tight(self, layout) -> None:
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(3)
+        layout.setContentsMargins(8, 7, 8, 6)
+        layout.setSpacing(5)
 
     def _display_box(self) -> QGroupBox:
         box = QGroupBox("显示")
@@ -232,15 +307,19 @@ class MainWindow(QMainWindow):
             row.addWidget(button)
             button.toggled.connect(lambda on, name=key: on and self._set_mode(name))
         self._mode_buttons["fusion"].setChecked(True)
+        form.addRow("图像", row)
+        overlays = QHBoxLayout()
+        overlays.setSpacing(12)
         self.chk_pet_gray = QCheckBox("灰度")
         self.chk_pet_gray.setToolTip("PET 用灰度显示，仍按 SUV 最小和最大映射。融合时 PET 那一层也是灰度。")
         self.chk_pet_gray.toggled.connect(lambda *_: self._refresh())
-        row.addWidget(self.chk_pet_gray)
+        overlays.addWidget(self.chk_pet_gray)
         self.chk_cross = QCheckBox("十字")
         self.chk_cross.setChecked(True)
         self.chk_cross.toggled.connect(lambda *_: self._refresh(images=set()))
-        row.addWidget(self.chk_cross)
-        form.addRow("图像", row)
+        overlays.addWidget(self.chk_cross)
+        overlays.addStretch(1)
+        form.addRow("叠加", overlays)
         self.fusion = QSlider(Qt.Orientation.Horizontal)
         self.fusion.setRange(0, 100)
         self.fusion.setValue(45)
@@ -301,7 +380,7 @@ class MainWindow(QMainWindow):
             spin.setDecimals(1)
             spin.setValue(value)
             spin.setMaximumWidth(64)
-            spin.valueChanged.connect(lambda *_: self._refresh())
+            spin.valueChanged.connect(self._on_suv_range)
         suv_row = QHBoxLayout()
         suv_row.setSpacing(3)
         suv_row.addWidget(QLabel("SUV"))
@@ -311,14 +390,23 @@ class MainWindow(QMainWindow):
         layout.addLayout(suv_row, 2, 0, 1, 3)
         return box
 
+    def _on_suv_range(self, *_):
+        if self.suv_min.value() >= self.suv_max.value():
+            self.suv_min.blockSignals(True)
+            self.suv_min.setValue(self.suv_max.value() - 0.1)
+            self.suv_min.blockSignals(False)
+        self._refresh()
+
     def _action_box(self) -> QGroupBox:
         box = QGroupBox("病灶操作")
         layout = QGridLayout(box)
         self._tight(layout)
         self.btn_seed = QPushButton("点选")
         self.btn_delete = QPushButton("删除")
-        self.btn_clear = QPushButton("清除框")
+        self.btn_clear = QPushButton("取消选框")
         self.btn_save = QPushButton("保存")
+        self.btn_save.setObjectName("saveButton")
+        self.btn_delete.setProperty("danger", True)
         self.btn_seed.setCheckable(True)
         self.btn_seed.setToolTip("打开后，在病灶上单击。以该点为种子向外找边界，再按边界内 41% SUVmax 生成 ROI 和边界框。")
         self.btn_delete.setToolTip("删除选中病灶，其他编号不变")
@@ -339,9 +427,9 @@ class MainWindow(QMainWindow):
         self._tight(layout)
         self.tool_hint = QLabel("先选中表格里的病灶。")
         self.tool_hint.setWordWrap(True)
-        self.tool_hint.setStyleSheet("font-size: 11px; color: #bdbdbd;")
+        self.tool_hint.setObjectName("toolHint")
         layout.addWidget(self.tool_hint, 0, 0, 1, 4)
-        layout.addWidget(QLabel("半径"), 1, 0)
+        layout.addWidget(QLabel("半径(体素)"), 1, 0)
         self.spin_brush = QSpinBox()
         self.spin_brush.setRange(3, 15)
         self.spin_brush.setValue(5)
@@ -351,7 +439,7 @@ class MainWindow(QMainWindow):
         self.btn_pen = self._tool_button("画笔", self._on_pen)
         self.btn_poly = self._tool_button("多边形", self._on_polygon)
         self.btn_undo = QPushButton("撤销")
-        self.btn_undo.setToolTip("撤销上一步手工修改")
+        self.btn_undo.setToolTip("撤销上一步勾画、新建、更新或删除")
         self.btn_undo.clicked.connect(self._undo_edit)
         layout.addWidget(self.btn_brush, 2, 0)
         layout.addWidget(self.btn_pen, 2, 1)
@@ -368,7 +456,7 @@ class MainWindow(QMainWindow):
     def _checked_tool_style(self, on: bool) -> str:
         if not on:
             return ""
-        return "QPushButton { border: 2px solid #7dff6a; background: #102416; }"
+        return "QPushButton { border: 1px solid #7799b8; background: #2c4e69; color: #f2f7fb; }"
 
     def _lesion_box(self) -> QGroupBox:
         box = QGroupBox("病灶")
@@ -379,9 +467,16 @@ class MainWindow(QMainWindow):
         self.btn_outline.toggled.connect(self._on_outline)
         layout.addWidget(self.btn_outline)
         self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["编号", "CT 的 k", "SUVmax", "体素", ""])
+        self.table.setHorizontalHeaderLabels(["编号", "CT 的 k", "SUVmax", "体素", "操作"])
         self.table.horizontalHeader().setStretchLastSection(False)
         self.table.setColumnWidth(4, 52)
+        self.table.setMinimumHeight(140)
+        self.table.setShowGrid(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        for column in range(4):
+            self.table.horizontalHeader().setSectionResizeMode(column, QHeaderView.ResizeMode.ResizeToContents)
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table.setSortingEnabled(False)
@@ -441,31 +536,35 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"{self.data_root}  ·  {self.browser.topLevelItemCount()} 名患者")
 
     def load_patient(self, folder: Path, *, sync: bool = False) -> bool:
-        """sync=True 时在当前线程读取，供测试使用。"""
+        if self._worker is not None and self._worker.isRunning():
+            return False
         if not self._resolve_dirty():
             return False
         folder = Path(folder)
-        locked, who = acquire_lock(folder)
-        if locked and not sync:
-            answer = QMessageBox.question(
-                self, "患者正在被编辑",
-                f"{who}\n\n两个人同时改同一名患者会互相覆盖。仍要打开吗？",
-            )
-            if answer != QMessageBox.StandardButton.Yes:
-                return False
-        if self.study is not None:
-            release_lock(self.study.folder)
+        try:
+            write_lock(folder)
+        except Exception as exc:
+            QMessageBox.warning(self, "患者无法编辑", str(exc))
+            self._reselect_current()
+            return False
+        self._pending_folder = folder
         if sync:
             try:
                 study = load_study(folder)
+                return self._install_study(study)
             except Exception as exc:
-                _LOG.exception("读取患者失败：%s", folder)
+                self._load_failed_cleanup()
                 QMessageBox.warning(self, "无法读取", str(exc))
                 return False
-            self._install_study(study)
-            return True
         self._begin_async_load(folder)
         return True
+
+    def _load_failed_cleanup(self):
+        if self._pending_folder is not None:
+            if self.study is None or self.study.folder != self._pending_folder:
+                release_lock(self._pending_folder)
+        self._pending_folder = None
+        self._reselect_current()
 
     def _begin_async_load(self, folder: Path) -> None:
         if self._worker is not None and self._worker.isRunning():
@@ -493,6 +592,7 @@ class MainWindow(QMainWindow):
 
     def _on_worker_fail(self, message: str) -> None:
         self._close_progress()
+        self._load_failed_cleanup()
         if self.study is None:
             self.browser.blockSignals(True)
             self.browser.clearSelection()
@@ -509,12 +609,30 @@ class MainWindow(QMainWindow):
 
     def _install_study(self, study: StudyVolume) -> None:
         try:
+            write_lock(study.folder)
             lesions, mask, note = load_annotations(study)
         except Exception as exc:
             _LOG.exception("读取已有勾画失败：%s", study.folder)
             QMessageBox.warning(self, "已有勾画无法读取", f"{exc}\n\n日志：{log_file()}")
-            lesions, mask, note = [], np.zeros(study.ct.shape, dtype=np.uint16), ""
+            self._annotation_error = study.folder
+            self._load_failed_cleanup()
+            if self.study is None or self.study.folder != study.folder:
+                release_lock(study.folder)
+            self.btn_save.setEnabled(self.study is not None and self.study.folder != study.folder)
+            return False
+        previous_study = self.study
+        self._pending_folder = None
+        self._annotation_error = None
+        self.btn_save.setEnabled(True)
         study.mask = mask
+        try:
+            remember_lesion_ids(study, lesions)
+        except Exception as exc:
+            release_lock(study.folder)
+            QMessageBox.warning(self, "无法记录病灶编号", str(exc))
+            return False
+        if previous_study is not None and previous_study.folder != study.folder:
+            release_lock(previous_study.folder)
         self.study = study
         self.lesions = lesions
         self._box = lesions[0].box if lesions else None
@@ -523,6 +641,7 @@ class MainWindow(QMainWindow):
         self._set_dirty(False)
         self._gesture_reset = None
         self.editor.reset()
+        self.btn_seed.setChecked(False)
         self._release_edit_buttons()
         self._ijk = tuple(int(n // 2) for n in study.ct.shape)
         if lesions:
@@ -537,6 +656,7 @@ class MainWindow(QMainWindow):
             text += "  ·  " + note
         self.statusBar().showMessage(text)
         _LOG.info("%s  已有病灶 %d", text, len(lesions))
+        return True
 
     def _on_patient_selected(self) -> None:
         item = self.browser.currentItem()
@@ -658,6 +778,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(text)
 
     def _on_slice(self, plane: str, index: int) -> None:
+        self._finish_active_stroke()
         self._last_plane = plane
         i, j, k = self._ijk
         if plane == "axial":
@@ -677,6 +798,7 @@ class MainWindow(QMainWindow):
             self._refresh(images={plane})
 
     def _on_crosshair(self, _plane: str, i: int, j: int, k: int) -> None:
+        self._finish_active_stroke()
         old = self._ijk
         self._ijk = (i, j, k)
         self._drop_edit_if_slice_moved()
@@ -713,6 +835,12 @@ class MainWindow(QMainWindow):
         lesion = next((item for item in self.lesions if item.lesion_id == int(lesion_id)), None)
         if lesion is None:
             return
+        if self._selected != lesion.lesion_id:
+            self._finish_active_stroke()
+            self.editor.clear_pen()
+            self.editor.clear_polygon()
+            self.editor.tool = "box"
+            self._release_edit_buttons()
         self._selected = lesion.lesion_id
         if self._box_commit != "new":
             self._box = lesion.box
@@ -796,6 +924,7 @@ class MainWindow(QMainWindow):
         self._choose_tool("polygon", on)
 
     def _choose_tool(self, tool: str, on: bool) -> None:
+        self._finish_active_stroke()
         buttons = {"brush": self.btn_brush, "pen": self.btn_pen, "polygon": self.btn_poly}
         if on and self.btn_seed.isChecked():
             self.btn_seed.setChecked(False)
@@ -872,6 +1001,10 @@ class MainWindow(QMainWindow):
         )
         self._apply_edit(result)
 
+    def _finish_active_stroke(self):
+        if self.study is not None and self.editor._stroke:
+            self._apply_edit(self.editor._finish_brush(self.study, self.lesions, self._selected))
+
     def _undo_edit(self) -> None:
         if self.study is None:
             return
@@ -891,6 +1024,9 @@ class MainWindow(QMainWindow):
     def _apply_edit(self, result) -> None:
         self.lesions = result.lesions
         self._selected = result.selected
+        selected = next((item for item in self.lesions if item.lesion_id == self._selected), None)
+        self._box = selected.box if selected else None
+        self._box_selected = selected is not None
         if result.dirty:
             self._set_dirty(True)
             self._ensure_outline()
@@ -925,8 +1061,12 @@ class MainWindow(QMainWindow):
                 return
             self._add_manual_lesion(replace_id)
             return
+        if np.any(result.component & (self.study.mask != 0) & (self.study.mask != int(replace_id or 0))):
+            self.statusBar().showMessage("分割区域与其他病灶重叠，未修改。请缩小框或编辑原病灶。")
+            return
+        self.editor._push(self.study, self.lesions, self._selected)
         if replace_id is None:
-            lesion_id = max((item.lesion_id for item in self.lesions), default=0) + 1
+            lesion_id = allocate_lesion_id(self.study, self.lesions)
         else:
             lesion_id = int(replace_id)
             self.study.mask[self.study.mask == lesion_id] = 0
@@ -959,11 +1099,13 @@ class MainWindow(QMainWindow):
         return self._clip_box(Box(i - ni, i + ni, j - nj, j + nj, k - nk, k + nk))
 
     def _add_manual_lesion(self, replace_id: int | None) -> None:
+        self.editor._push(self.study, self.lesions, self._selected)
         if replace_id is None:
-            lesion_id = max((item.lesion_id for item in self.lesions), default=0) + 1
+            lesion_id = allocate_lesion_id(self.study, self.lesions)
         else:
             lesion_id = int(replace_id)
         lesion = lesion_from_box(self.study, lesion_id, self._box, 0.0, 0.0, int(np.count_nonzero(self.study.mask == lesion_id)))
+        lesion.method = "manual"
         self.lesions = [item for item in self.lesions if item.lesion_id != lesion_id]
         self.lesions.append(lesion)
         self.lesions.sort(key=lambda item: item.lesion_id)
@@ -981,6 +1123,12 @@ class MainWindow(QMainWindow):
     def _retarget_box(self, lesion_id: int) -> None:
         old = next(item for item in self.lesions if item.lesion_id == lesion_id)
         count = int(np.count_nonzero(self.study.mask == lesion_id))
+        if count:
+            self._box = old.box
+            self.statusBar().showMessage("新框无法生成有效分割，已保留原病灶及框。")
+            self._refresh()
+            return
+        self.editor._push(self.study, self.lesions, self._selected)
         lesion = lesion_from_box(self.study, lesion_id, self._box, old.suv_max, old.suv_threshold, count)
         self.lesions = [lesion if item.lesion_id == lesion_id else item for item in self.lesions]
         self._selected = lesion_id
@@ -992,6 +1140,10 @@ class MainWindow(QMainWindow):
 
     def _on_seed_mode(self, on: bool) -> None:
         if on:
+            self._finish_active_stroke()
+            self.editor.tool = "box"
+            self.editor.clear_pen()
+            self.editor.clear_polygon()
             self._release_edit_buttons()
         for view in self.views:
             view.set_seed_mode(on)
@@ -1025,7 +1177,7 @@ class MainWindow(QMainWindow):
         self.btn_outline.setChecked(True)
         self.btn_outline.blockSignals(False)
         self.btn_outline.setStyleSheet(
-            "QPushButton { border: 2px solid #7dff6a; background: #102416; }"
+            "QPushButton { border: 1px solid #7799b8; background: #2c4e69; color: #f2f7fb; }"
         )
 
     def _delete_lesion(self) -> None:
@@ -1047,6 +1199,7 @@ class MainWindow(QMainWindow):
         if self.study is None:
             return
         lesion_id = int(lesion_id)
+        self.editor._push(self.study, self.lesions, self._selected)
         self.study.mask[self.study.mask == lesion_id] = 0
         self.lesions = [item for item in self.lesions if item.lesion_id != lesion_id]
         if self._selected == lesion_id:
@@ -1065,6 +1218,17 @@ class MainWindow(QMainWindow):
 
     def _save(self) -> bool:
         if self.study is None:
+            return False
+        if self._annotation_error == self.study.folder or not owns_lock(self.study.folder):
+            QMessageBox.warning(self, "停止保存", "标注加载失败或已失去编辑锁，请重新打开患者后再保存。")
+            return False
+        if self.editor.pen_points:
+            QMessageBox.information(self, "请先完成画笔", "请先封闭画笔路径，或切换工具取消未完成的这一笔，再保存。")
+            return False
+        if self.editor._stroke:
+            self._apply_edit(self.editor._finish_brush(self.study, self.lesions, self._selected))
+        if self.editor._poly_drag is not None:
+            QMessageBox.information(self, "请先完成多边形", "请松开多边形控制点后再保存。")
             return False
         try:
             table, nii = save_annotations(self.study, self.lesions, self.study.mask)
@@ -1099,6 +1263,7 @@ class MainWindow(QMainWindow):
             for col, value in enumerate(values):
                 self.table.setItem(row, col, QTableWidgetItem(value))
             button = QPushButton("删除")
+            button.setProperty("danger", True)
             button.setToolTip("删除这一号的 ROI 和边界框，其他编号不变")
             button.clicked.connect(lambda _=False, lid=lesion.lesion_id: self._delete_one(lid))
             self.table.setCellWidget(row, 4, button)
@@ -1114,6 +1279,12 @@ class MainWindow(QMainWindow):
         if row < 0 or row >= len(self.lesions):
             return
         lesion = self.lesions[row]
+        if self._selected != lesion.lesion_id:
+            self._finish_active_stroke()
+            self.editor.clear_pen()
+            self.editor.clear_polygon()
+            self.editor.tool = "box"
+            self._release_edit_buttons()
         self._selected = lesion.lesion_id
         self._box = lesion.box
         self._box_selected = True
@@ -1140,6 +1311,12 @@ class MainWindow(QMainWindow):
         if row < 0 or row >= len(self.lesions) or self.study is None:
             return
         lesion = self.lesions[row]
+        if self._selected != lesion.lesion_id:
+            self._finish_active_stroke()
+            self.editor.clear_pen()
+            self.editor.clear_polygon()
+            self.editor.tool = "box"
+            self._release_edit_buttons()
         self._selected = lesion.lesion_id
         self._box = lesion.box
         self._box_selected = True
@@ -1169,7 +1346,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("还没有病灶，无法显示边缘")
             return
         self.btn_outline.setStyleSheet(
-            "QPushButton { border: 2px solid #7dff6a; background: #102416; }" if on else ""
+            "QPushButton { border: 1px solid #7799b8; background: #2c4e69; color: #f2f7fb; }" if on else ""
         )
         self._refresh()
 
@@ -1213,7 +1390,7 @@ class MainWindow(QMainWindow):
         cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
         box.exec()
         clicked = box.clickedButton()
-        if clicked == cancel:
+        if clicked is None or clicked == cancel:
             return False
         if clicked == save:
             return self._save()
@@ -1221,6 +1398,9 @@ class MainWindow(QMainWindow):
         return True
 
     def _choose_root(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self.statusBar().showMessage("请等待当前患者读取完成")
+            return
         selected = QFileDialog.getExistingDirectory(self, "打开数据目录", str(self.data_root))
         if not selected:
             return
@@ -1229,6 +1409,21 @@ class MainWindow(QMainWindow):
         if self.study is not None:
             release_lock(self.study.folder)
             self.study = None
+        self.lesions = []
+        self._selected = None
+        self._box = None
+        self._box_selected = False
+        self.editor.reset()
+        self.btn_seed.setChecked(False)
+        self._release_edit_buttons()
+        self.table.setRowCount(0)
+        self.box_info.setText("当前框：无")
+        for view in self.views:
+            view.image.clear()
+            view.show_boxes([], None, None, False, 0, 0, 0)
+            view.show_marks([])
+            view.show_pen([])
+            view.show_polygon([])
         self.data_root = Path(selected)
         self.reload_patients()
         self._store_settings()
@@ -1298,6 +1493,11 @@ class MainWindow(QMainWindow):
             _LOG.warning("无法写入设置 %s", path)
 
     def closeEvent(self, event) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            event.ignore()
+            self.statusBar().showMessage("正在读取患者，请读取完成后关闭")
+            return
+        self._finish_active_stroke()
         if not self._resolve_dirty():
             event.ignore()
             return

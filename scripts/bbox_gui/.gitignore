@@ -4,3 +4,5 @@ dist/
 *.spec.bak
 __pycache__/
 *.pyc
+.build-venv/
+release/

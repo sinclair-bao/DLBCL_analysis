@@ -351,8 +351,10 @@ class AppTests(unittest.TestCase):
             )
             self.assertEqual([item.lesion_id for item in window.lesions], [1])
             window.btn_seed.setChecked(True)
+            kept = window.study.mask.copy()
             window._on_seed("axial", hot[0], hot[1], hot[2])
-            self.assertEqual([item.lesion_id for item in window.lesions], [1, 2])
+            self.assertEqual([item.lesion_id for item in window.lesions], [1])
+            self.assertTrue(np.array_equal(kept, window.study.mask))
             self.assertGreater(window.lesions[-1].voxel_count, 0)
             cold = window.study.pet.copy()
             window.study.pet[:] = 0
