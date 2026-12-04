@@ -16,10 +16,14 @@ set "BUILD_PY=%CD%\.build-venv\Scripts\python.exe"
 "%BUILD_PY%" -m pip install --only-binary=:all: -r requirements-windows-build.txt
 if errorlevel 1 goto failed
 set "QT_QPA_PLATFORM=offscreen"
-"%BUILD_PY%" -m unittest discover -s tests -v
+set "QT_QPA_FONTDIR=%WINDIR%\Fonts"
+echo [1/3] Running regression tests. Log: logs\windows-build-tests.log
+"%BUILD_PY%" -u run_build_tests.py
 if errorlevel 1 goto failed
+echo [2/3] Building Windows EXE...
 "%BUILD_PY%" -m PyInstaller --noconfirm --clean bbox_gui.spec
 if errorlevel 1 goto failed
+echo [3/3] Checking the packaged EXE...
 "%BUILD_PY%" verify_windows_release.py
 if errorlevel 1 goto failed
 set "QT_QPA_PLATFORM="

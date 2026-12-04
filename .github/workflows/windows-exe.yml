@@ -33,6 +33,7 @@ jobs:
         with:
           name: Windows-build-diagnostics
           path: |
+            scripts/bbox_gui/logs/windows-build-tests.log
             scripts/bbox_gui/dist/smoke-report.json
             scripts/bbox_gui/dist/build-dependencies.txt
             scripts/bbox_gui/build/DLBCL_BBox/warn-DLBCL_BBox.txt

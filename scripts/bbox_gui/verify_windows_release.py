@@ -16,6 +16,9 @@ report = root / 'dist' / 'smoke-report.json'
 report.unlink(missing_ok=True)
 env = os.environ.copy()
 env['QT_QPA_PLATFORM'] = 'offscreen'
+fonts = Path(env.get('WINDIR', env.get('SystemRoot', 'C:/Windows'))) / 'Fonts'
+if fonts.is_dir():
+    env['QT_QPA_FONTDIR'] = str(fonts)
 process = subprocess.run([str(exe), '--self-test', '--smoke-report', str(report)], env=env, timeout=180)
 if process.returncode or not report.is_file() or not json.loads(report.read_text(encoding='utf-8')).get('passed'):
     raise SystemExit('Packaged EXE smoke test failed. Inspect dist/smoke-report.json.')
