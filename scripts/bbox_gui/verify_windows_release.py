@@ -42,6 +42,8 @@ for distribution in importlib.metadata.distributions():
 with zipfile.ZipFile(package, 'w', zipfile.ZIP_DEFLATED) as archive:
     archive.write(exe, exe.name)
     archive.write(root / '操作手册.md', '操作手册.md')
+    if (root / '操作手册.pdf').is_file():
+        archive.write(root / '操作手册.pdf', '操作手册.pdf')
     archive.write(root / 'Windows用户说明.txt', '使用说明.txt')
     archive.write(report, '构建自检结果.json')
     for item in notices.rglob('*'):
