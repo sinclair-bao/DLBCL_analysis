@@ -60,7 +60,7 @@ from viewer import PlaneView, slice_marks, slice_rgb
 from volume import StudyVolume, load_study
 
 _LOG = get_logger("bbox_gui.ui")
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 
 _STYLE = """
 QWidget {
@@ -1082,6 +1082,10 @@ class MainWindow(QMainWindow):
             item.voxel_count = int(np.count_nonzero(self.study.mask == item.lesion_id))
         self._selected = lesion_id
         self._box_selected = True
+        # Every displayed plane must intersect the new/updated region.
+        b = self._box.normalized()
+        limits = ((b.i0,b.i1),(b.j0,b.j1),(b.k0,b.k1))
+        self._ijk = tuple(int(np.clip(v, lo, hi)) for v,(lo,hi) in zip(self._ijk,limits))
         self._set_dirty(True)
         self._ensure_outline()
         self._fill_table()
@@ -1112,6 +1116,10 @@ class MainWindow(QMainWindow):
         self.lesions.sort(key=lambda item: item.lesion_id)
         self._selected = lesion_id
         self._box_selected = True
+        # Every displayed plane must intersect the new/updated region.
+        b = self._box.normalized()
+        limits = ((b.i0,b.i1),(b.j0,b.j1),(b.k0,b.k1))
+        self._ijk = tuple(int(np.clip(v, lo, hi)) for v,(lo,hi) in zip(self._ijk,limits))
         self._set_dirty(True)
         self._ensure_outline()
         self._fill_table()
@@ -1134,6 +1142,10 @@ class MainWindow(QMainWindow):
         self.lesions = [lesion if item.lesion_id == lesion_id else item for item in self.lesions]
         self._selected = lesion_id
         self._box_selected = True
+        # Every displayed plane must intersect the new/updated region.
+        b = self._box.normalized()
+        limits = ((b.i0,b.i1),(b.j0,b.j1),(b.k0,b.k1))
+        self._ijk = tuple(int(np.clip(v, lo, hi)) for v,(lo,hi) in zip(self._ijk,limits))
         self._set_dirty(True)
         self._fill_table()
         self._refresh()

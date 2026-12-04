@@ -224,6 +224,41 @@ class DrawImage(pg.ImageItem):
             self.dragged.emit(ev.buttonDownPos(), ev.pos(), which)
 
 
+class BoxHandleCurve(pg.PlotCurveItem):
+    """Handle drags also work outside the image rectangle."""
+    def __init__(self, owner):
+        super().__init__(pen=pg.mkPen("#ffd24a", width=1))
+        self.owner = owner
+        self.setClickable(True, width=12)
+
+    def hoverEvent(self, ev):
+        if ev.isExit():
+            return
+        pos = self.owner.image.mapFromScene(ev.scenePos())
+        if self.owner._handle_hit(pos.x(), pos.y()) is not None:
+            ev.acceptDrags(Qt.MouseButton.LeftButton)
+            ev.acceptClicks(Qt.MouseButton.LeftButton)
+
+    def mouseClickEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton:
+            self.owner._on_press(self.owner.image.mapFromScene(ev.scenePos()))
+            ev.accept()
+        else:
+            ev.ignore()
+
+    def mouseDragEvent(self, ev):
+        if ev.button() != Qt.MouseButton.LeftButton:
+            ev.ignore()
+            return
+        ev.accept()
+        start = self.owner.image.mapFromScene(ev.buttonDownScenePos())
+        end = self.owner.image.mapFromScene(ev.scenePos())
+        if ev.isFinish():
+            self.owner._on_finish(start, end)
+        else:
+            self.owner._on_drag(start, end)
+
+
 class PlaneView(QWidget):
     slice_changed = Signal(str, int)
     crosshair = Signal(str, int, int, int)
@@ -258,7 +293,7 @@ class PlaneView(QWidget):
         self.vline = pg.InfiniteLine(angle=90, pen=pg.mkPen("#5ec8ff", width=1))
         self.rect = pg.PlotCurveItem(pen=pg.mkPen("#ffd24a", width=2))
         self.others = pg.PlotCurveItem(pen=pg.mkPen("#8d8260", width=1))
-        self.handles = pg.PlotCurveItem(pen=pg.mkPen("#ffd24a", width=1))
+        self.handles = BoxHandleCurve(self)
         self.pen_line = pg.PlotCurveItem(pen=pg.mkPen("#7dff6a", width=1))
         self.pen_start = pg.PlotCurveItem(pen=pg.mkPen("#7dff6a", width=1))
         self.pen_end = pg.PlotCurveItem(pen=pg.mkPen("#ffb020", width=1))
@@ -271,6 +306,8 @@ class PlaneView(QWidget):
         ):
             item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             self.box.addItem(item)
+        self.handles.setAcceptedMouseButtons(Qt.MouseButton.LeftButton)
+        self._drag_offset = (0, 0, 0)
         self.box.undo_clicked.connect(self.undo_requested.emit)
         self.image.pressed.connect(self._on_press)
         self.image.dragged.connect(self._on_drag)
@@ -486,17 +523,17 @@ class PlaneView(QWidget):
             self.handles.setData([], [])
 
     def _handle_points(self, xs: list[float], ys: list[float]) -> tuple[list[float], list[float]]:
-        """一层厚的框，控制点拉开到线的两侧，避免四个点叠在一起。"""
-        hx = list(xs[:4])
-        hy = list(ys[:4])
+        """Keep opposite handles at least 18 screen pixels apart at every zoom."""
+        hx, hy = list(xs[:4]), list(ys[:4])
         if len(hx) < 4:
             return hx, hy
-        if abs(xs[1] - xs[0]) < self._col_mm * 2:
-            shift = _THIN_GRAB * self._col_mm
-            hx = [xs[0] - shift, xs[1] + shift, xs[2] + shift, xs[3] - shift]
-        if abs(ys[2] - ys[0]) < self._row_mm * 2:
-            shift = _THIN_GRAB * self._row_mm
-            hy = [ys[0] - shift, ys[1] - shift, ys[2] + shift, ys[3] + shift]
+        px, py = self.box.viewPixelSize()
+        shift_x = max(0.0, (18 * abs(float(px)) - abs(xs[1]-xs[0])) / 2)
+        shift_y = max(0.0, (18 * abs(float(py)) - abs(ys[2]-ys[0])) / 2)
+        if shift_x:
+            hx = [xs[0]-shift_x,xs[1]+shift_x,xs[2]+shift_x,xs[3]-shift_x]
+        if shift_y:
+            hy = [ys[0]-shift_y,ys[1]-shift_y,ys[2]+shift_y,ys[3]+shift_y]
         return hx, hy
 
     def show_marks(self, marks: list[tuple[str, float, float, str]]) -> None:
@@ -574,6 +611,29 @@ class PlaneView(QWidget):
                 found = int(lesion_id)
         return found
 
+    def _handle_hit(self, col: float, row: float) -> str | None:
+        if self._region is None or not len(self.handles.getData()[0]):
+            return None
+        xs, ys = self._outline_mm(self._region, *self._index)
+        hx, hy = self._handle_points(xs, ys)
+        px, py = self.box.viewPixelSize()
+        # Match the rendered square, including its spread outside a thin slab.
+        tolerance_x = max(abs(float(px)) * 7, self._mark_half())
+        tolerance_y = max(abs(float(py)) * 7, self._mark_half())
+        names = {"axial": ("i1j1", "i0j1", "i0j0", "i1j0"),
+                 "coronal": ("i1k1", "i0k1", "i0k0", "i1k0"),
+                 "sagittal": ("j0k1", "j1k1", "j1k0", "j0k0")}[self.plane]
+        hits = []
+        for x, y, name in zip(hx, hy, names):
+            dx, dy = abs(col * self._col_mm - x), abs(row * self._row_mm - y)
+            if dx <= tolerance_x and dy <= tolerance_y:
+                hits.append((dx / tolerance_x + dy / tolerance_y, name))
+        return min(hits)[1] if hits else None
+
+    def _drag_voxel(self, pos):
+        raw = self._voxel(pos)
+        return tuple(int(np.clip(raw[a] + self._drag_offset[a], 0, self._shape[a]-1)) for a in range(3))
+
     def _classify(self, col: float, row: float) -> str:
         """outside、inside，或抓住的边，例如 i0、j1、i0k1。
 
@@ -582,6 +642,9 @@ class PlaneView(QWidget):
         region = self._region
         if region is None:
             return "outside"
+        handle = self._handle_hit(col, row)
+        if handle is not None:
+            return handle
         edges = self._edge_table(region)
         cols = [coord for _name, coord, kind in edges if kind == "col"]
         rows = [coord for _name, coord, kind in edges if kind == "row"]
@@ -626,6 +689,9 @@ class PlaneView(QWidget):
         return "outside"
 
     def _emit_pick(self, col: float, row: float) -> None:
+        # The selected handle may lie outside the thin box's normal hit area.
+        if self._handle_hit(col, row) is not None:
+            return
         picked = self._box_at(col, row)
         if picked is None:
             return
@@ -656,7 +722,10 @@ class PlaneView(QWidget):
             return
         col, row = self._pixel(pos)
         self._emit_pick(col, row)
+        handle = self._handle_hit(col, row)
         self.box_select.emit(self._classify(col, row) != "outside")
+        if handle is not None:
+            return
         voxel = self._voxel(pos)
         self.crosshair.emit(self.plane, *voxel)
 
@@ -668,14 +737,21 @@ class PlaneView(QWidget):
             return
         if button != "left":
             return
-        start_voxel = self._voxel(start)
-        end_voxel = self._voxel(pos)
         if self._drag_start is None:
-            self._drag_start = start_voxel
+            start_voxel = self._voxel(start)
             down_col, down_row = self._pixel(start)
             self._emit_pick(down_col, down_row)
-            self.box_anchor.emit(self.plane, start_voxel, self._classify(down_col, down_row))
-        self.box_dragged.emit(self.plane, self._drag_start, end_voxel, False)
+            hit = self._classify(down_col, down_row)
+            offset = [0, 0, 0]
+            if self._region is not None and hit not in ("inside", "outside"):
+                for axis, letter in enumerate("ijk"):
+                    for side in (0, 1):
+                        if f"{letter}{side}" in hit:
+                            offset[axis] = getattr(self._region, f"{letter}{side}") - start_voxel[axis]
+            self._drag_offset = tuple(offset)
+            self._drag_start = tuple(start_voxel[a] + offset[a] for a in range(3))
+            self.box_anchor.emit(self.plane, self._drag_start, hit)
+        self.box_dragged.emit(self.plane, self._drag_start, self._drag_voxel(pos), False)
 
     def _on_finish(self, start, pos, button: str = "left") -> None:
         if self._edit_tool != "box":
@@ -686,9 +762,10 @@ class PlaneView(QWidget):
             self._drag_start = None
             return
         start_voxel = self._drag_start or self._voxel(start)
-        end_voxel = self._voxel(pos)
+        end_voxel = self._drag_voxel(pos)
         moved = start_voxel != end_voxel
         self._drag_start = None
+        self._drag_offset = (0, 0, 0)
         if moved:
             self.box_dragged.emit(self.plane, start_voxel, end_voxel, True)
         else:

@@ -28,7 +28,7 @@ echo [3/3] Checking the packaged EXE...
 if errorlevel 1 goto failed
 set "QT_QPA_PLATFORM="
 echo.
-echo SUCCESS: release\DLBCL_BBox_1.1.1_Windows_x64.zip
+echo SUCCESS: release\DLBCL_BBox_1.1.2_Windows_x64.zip
 echo Send the release ZIP to end users. They only need to extract and run the EXE.
 if not defined CI pause
 exit /b 0

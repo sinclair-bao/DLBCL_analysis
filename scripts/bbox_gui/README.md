@@ -55,7 +55,7 @@ python scripts/bbox_gui/app.py
 
 ## 打成 Windows 程序
 
-需要在一台 64 位 Windows 上打包，不能在当前这台 Linux 上直接生成可用的 exe。把整个 `scripts/bbox_gui` 目录拷过去，安装 Python 3.11（64 位，包含 py 启动器），双击 `build_windows.bat`。脚本会创建独立构建环境、运行回归、打包，并执行冻结程序自检。通过后将 `release/DLBCL_BBox_1.1.1_Windows_x64.zip` 发给合作者。对方不需要安装 Python、conda 或影像库。第一次打开会稍慢。用 **文件 → 打开数据目录** 选到放有患者文件夹的位置。
+需要在一台 64 位 Windows 上打包，不能在当前这台 Linux 上直接生成可用的 exe。把整个 `scripts/bbox_gui` 目录拷过去，安装 Python 3.11（64 位，包含 py 启动器），双击 `build_windows.bat`。脚本会创建独立构建环境、运行回归、打包，并执行冻结程序自检。通过后将 `release/DLBCL_BBox_1.1.2_Windows_x64.zip` 发给合作者。对方不需要安装 Python、conda 或影像库。第一次打开会稍慢。用 **文件 → 打开数据目录** 选到放有患者文件夹的位置。
 
 ## 1.1.0 可靠性修复
 
@@ -72,3 +72,7 @@ python scripts/bbox_gui/app.py
 回归：`QT_QPA_PLATFORM=offscreen python -m unittest discover -s tests -v`。
 
 Windows构建步骤见 `Windows打包发布步骤.txt`；也可在仓库Actions中手动运行 `Build Windows EXE`，使用云端Windows环境构建。本仓库未附带已验收Windows exe；应在Windows构建并通过目标机器验收后发布。
+
+## 1.1.2 三视图调整
+
+初次在单断面框选仍保持当前一层厚，避免无依据自动增加病灶范围。选择病灶后，三个视图都会定位至框内；在其余断面抓住黄框四角控制点即可拉厚。控制点按屏幕像素分开，命中与显示一致，拖动按相对位移更新，保持病灶编号并重新计算框内mask。人工笔刷/画笔仍只修改当前层。

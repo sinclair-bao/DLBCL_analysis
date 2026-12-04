@@ -1,4 +1,4 @@
-DLBCL BBox 1.1.1 Windows 打包发布步骤
+DLBCL BBox 1.1.2 Windows 打包发布步骤
 
 目标：Windows 10/11 x64。最终使用者无需安装Python、Conda、CUDA或Python库。
 构建产物为一个exe，加说明文档后压缩为发布ZIP。使用者解压并双击exe即可。
@@ -18,8 +18,8 @@ DLBCL BBox 1.1.1 Windows 打包发布步骤
 6. 构建会在Windows环境中自动安装依赖、运行测试、生成单文件exe，
    再运行打包后exe的模拟患者加载/分割/保存重载自检。
 7. 成功后，在该次运行页面底部 Artifacts 下载：
-   DLBCL_BBox_1.1.1_Windows_x64
-8. 解压下载的Artifact，里面的 DLBCL_BBox_1.1.1_Windows_x64.zip 就是待验收发布包。
+   DLBCL_BBox_1.1.2_Windows_x64
+8. 解压下载的Artifact，里面的 DLBCL_BBox_1.1.2_Windows_x64.zip 就是待验收发布包。
    Artifacts下载通常还有一层ZIP，请解压到能看到DLBCL_BBox.exe。
 9. 先在目标Windows电脑验收，确认后将该发布ZIP发给使用者。
 
@@ -36,12 +36,12 @@ https://github.com/actions/upload-artifact
 3. 打开bbox_gui文件夹，双击build_windows.bat。首次构建需要联网下载依赖。
 4. 脚本会创建独立.build-venv环境，不需要手动安装每个库，也不需要C/C++编译器。
 5. 等待显示SUCCESS。发布包位置：
-   bbox_gui/release/DLBCL_BBox_1.1.1_Windows_x64.zip
+   bbox_gui/release/DLBCL_BBox_1.1.2_Windows_x64.zip
 6. 如果构建失败，窗口保留错误；不要把未通过自检的dist exe作为正式发布版。
 
 发布给使用者的内容
 
-DLBCL_BBox_1.1.1_Windows_x64.zip
+DLBCL_BBox_1.1.2_Windows_x64.zip
   DLBCL_BBox.exe
   使用说明.txt
   操作手册.md

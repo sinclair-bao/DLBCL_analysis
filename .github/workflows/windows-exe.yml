@@ -24,7 +24,7 @@ jobs:
       - name: Downloadable portable release
         uses: actions/upload-artifact@v7
         with:
-          name: DLBCL_BBox_1.1.1_Windows_x64
+          name: DLBCL_BBox_1.1.2_Windows_x64
           path: scripts/bbox_gui/release/*.zip
           if-no-files-found: error
       - name: Build diagnostics

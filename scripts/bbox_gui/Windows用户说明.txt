@@ -1,4 +1,4 @@
-DLBCL 病灶框选 1.1.1 — Windows x64 免安装版
+DLBCL 病灶框选 1.1.2 — Windows x64 免安装版
 
 1. 完整解压ZIP到本机可写文件夹，再双击 DLBCL_BBox.exe。
 2. 不需要安装Python、Conda、CUDA、编译器或其他Python库；正常勾画不需要联网。
