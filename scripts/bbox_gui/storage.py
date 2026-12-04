@@ -295,7 +295,9 @@ def file_hash(path):
 
 
 def _sync_file(path):
-    with Path(path).open("rb") as handle:
+    # Windows FlushFileBuffers requires a write-capable handle. All callers
+    # synchronize files this application has just written or staged.
+    with Path(path).open("r+b") as handle:
         os.fsync(handle.fileno())
 
 

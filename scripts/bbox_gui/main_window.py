@@ -628,6 +628,7 @@ class MainWindow(QMainWindow):
         try:
             remember_lesion_ids(study, lesions)
         except Exception as exc:
+            _LOG.exception("记录病灶历史编号失败：%s", study.folder)
             release_lock(study.folder)
             QMessageBox.warning(self, "无法记录病灶编号", str(exc))
             return False

@@ -212,6 +212,29 @@ storage.save_annotations(s,[l],m)
             writer=csv.DictWriter(handle,fieldnames=rows[0].keys());writer.writeheader();writer.writerows(rows)
         with self.assertRaises(ValueError):load_annotations(self.study)
 
+    def test_sync_uses_write_capable_handle_and_preserves_bytes(self):
+        import storage
+        target = self.root / 'flush-test.bin'
+        original = b'annotation bytes must remain unchanged'
+        target.write_bytes(original)
+        real_sync = os.fsync
+        def windows_style_flush(fd):
+            # A zero-byte write validates write access without changing the file.
+            # This rejects a read-only fd on POSIX as Windows flushing does.
+            os.write(fd, b'')
+            real_sync(fd)
+        with patch('storage.os.fsync', windows_style_flush):
+            storage._sync_file(target)
+        self.assertEqual(target.read_bytes(), original)
+    def test_highwater_failure_is_logged_and_keeps_prior_patient(self):
+        w = self.window()
+        other = patient(self.root / 'other_20240101')
+        with patch('main_window.remember_lesion_ids', side_effect=OSError('flush denied')), patch.object(QMessageBox, 'warning') as dialog, self.assertLogs('bbox_gui.ui', level='ERROR') as captured:
+            self.assertFalse(w.load_patient(other.folder, sync=True))
+        self.assertTrue(any('flush denied' in line for line in captured.output))
+        self.assertEqual(w.study.folder, self.study.folder)
+        dialog.assert_called_once()
+
     def test_buttons_controls_menus_and_save_reload(self):
         w=self.window();w._box=Box(2,3,3,4,4,5);w._commit_box(None)
         for text,expected in [('软组织',(40,400)),('肺窗',(-600,1500)),('骨窗',(300,1500))]:
