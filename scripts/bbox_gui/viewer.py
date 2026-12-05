@@ -419,7 +419,9 @@ class PlaneView(QWidget):
         self.caption.setText(title)
         # 浮点 0–1 且关闭自动色阶时，pyqtgraph 绘制会因缺少 levels 失败，三个断面都是空白。
         shown = np.clip(np.asarray(rgb, dtype=np.float32) * 255.0, 0, 255).astype(np.uint8)
-        self.image.setImage(np.ascontiguousarray(shown), autoLevels=False)
+        # Auto-downsampling averages uint8 RGB into floats. Explicit byte-scale
+        # levels are required for that render path, including small/HiDPI views.
+        self.image.setImage(np.ascontiguousarray(shown), autoLevels=False, levels=(0, 255))
         rows, cols = rgb.shape[:2]
         self.image.setRect(QRectF(0, 0, cols * self._col_mm, rows * self._row_mm))
         self.slider.blockSignals(True)

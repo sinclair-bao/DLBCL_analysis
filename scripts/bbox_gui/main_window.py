@@ -60,7 +60,7 @@ from viewer import PlaneView, slice_marks, slice_rgb
 from volume import StudyVolume, load_study
 
 _LOG = get_logger("bbox_gui.ui")
-VERSION = "1.1.3"
+VERSION = "1.1.4"
 
 _STYLE = """
 QWidget {

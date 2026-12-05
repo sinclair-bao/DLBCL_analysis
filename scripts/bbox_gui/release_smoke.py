@@ -67,6 +67,18 @@ def run_smoke(report_path):
             if not (l.ct_i_min <= lo[0] <= hi[0] <= l.ct_i_max and l.ct_j_min <= lo[1] <= hi[1] <= l.ct_j_max and l.ct_k_min <= lo[2] <= hi[2] <= l.ct_k_max):
                 raise RuntimeError("Saved lesion box does not contain mask")
             report["checks"].append("CSV and NIfTI save/reload with permuted axes")
+            # Exercise the float RGB path used when fitting PET/CT into small
+            # viewports. Previously tiny synthetic images missed this failure.
+            for view in window.views:
+                original_factors = view.image._computeDownsampleFactors
+                try:
+                    view.image._computeDownsampleFactors = lambda: (2, 2)
+                    view.image.render()
+                    if view.image.qimage is None or view.image.qimage.isNull():
+                        raise RuntimeError("Downsampled PET/CT render failed")
+                finally:
+                    view.image._computeDownsampleFactors = original_factors
+            report["checks"].append("all three views render with automatic downsampling")
             window.close()
             window = None
             app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
