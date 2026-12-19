@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""把已在后台运行的 5 折微调进度上报到 ResearchDesk。
+"""把早停这一轮 5 折微调的进度上报到 ResearchDesk。
 
 企业微信由 ResearchDesk 服务端按通知设置转发。这里不保存微信凭据，
 也不读取受试者、路径或权重。上报失败只记错误类型，不中断训练。
@@ -19,16 +19,16 @@ sys.path.insert(0, "/home/sun/services/research-desk")
 from training_reporter import ResearchDeskReporter  # noqa: E402
 
 LOG_DIR = Path("/home/sun/Documents/DLBCL/logs/finetune_train")
-DRIVER_LOG = LOG_DIR / "driver.log"
+DRIVER_LOG = LOG_DIR / "driver_es.log"
 PID_FILE = LOG_DIR / "train.pid"
-STATE_FILE = LOG_DIR / "researchdesk_state.json"
+STATE_FILE = LOG_DIR / "researchdesk_state_es.json"
 RESULT_ROOT = Path(
     "/home/sun/Documents/DLBCL/autoPET/nnUNet_results/Dataset501_DLBCL_Lesion/"
-    "autoPET3_Trainer_DLBCL_200ep_LR5e4__nnUNetResEncUNetLPlansMultiTalent__3d_fullres"
+    "autoPET3_Trainer_DLBCL_ES_LR1e4__nnUNetResEncUNetLPlansMultiTalent__3d_fullres"
 )
-RUN_NAME = "DLBCL lesion finetune"
+RUN_NAME = "DLBCL lesion finetune early stop"
 NODE_ID = "sun-ms-7e06"
-EPOCHS_PER_FOLD = 200
+EPOCHS_PER_FOLD = 80
 
 
 def _reporter(run_id: str) -> ResearchDeskReporter:
@@ -134,6 +134,11 @@ def _parse_epochs(text: str) -> list[dict]:
     current: dict | None = None
     best = None
     for line in text.splitlines():
+        if "New best EMA pseudo Dice:" in line or "New best val Tversky:" in line:
+            best = float(line.rsplit(":", 1)[1].strip())
+            if epochs:
+                epochs[-1]["best_ema_dice"] = best
+            continue
         match = re.search(r"Epoch (\d+)\s*$", line)
         if match:
             current = {"epoch": int(match.group(1))}
@@ -150,6 +155,10 @@ def _parse_epochs(text: str) -> list[dict]:
             numbers = re.findall(r"float\d+\(([-+]?\d+(?:\.\d+)?)\)", line)
             if numbers:
                 current["pseudo_dice"] = float(numbers[0])
+        elif "Val Tversky " in line and "New best" not in line:
+            current["val_tversky"] = float(line.rsplit(None, 1)[1])
+        elif "Val FN rate " in line:
+            current["val_fn_rate"] = float(line.rsplit(None, 1)[1])
         elif "Epoch time:" in line:
             current["epoch_seconds"] = float(line.split("Epoch time:", 1)[1].split("s", 1)[0].strip())
             if "train_loss" in current and "pseudo_dice" in current:
@@ -157,10 +166,6 @@ def _parse_epochs(text: str) -> list[dict]:
                     current["best_ema_dice"] = best
                 epochs.append(current)
             current = None
-        elif "New best EMA pseudo Dice:" in line:
-            best = float(line.rsplit(":", 1)[1].strip())
-            if epochs:
-                epochs[-1]["best_ema_dice"] = best
     return epochs
 
 
@@ -168,6 +173,8 @@ def _metrics(fold: int, row: dict) -> dict[str, float]:
     ordered = {
         "fold": float(fold),
         "pseudo_dice": row.get("pseudo_dice"),
+        "val_tversky": row.get("val_tversky"),
+        "val_fn_rate": row.get("val_fn_rate"),
         "train_loss": row.get("train_loss"),
         "val_loss": row.get("val_loss"),
         "best_ema_dice": row.get("best_ema_dice"),
@@ -204,8 +211,15 @@ def _send(state: dict, reporter: ResearchDeskReporter, report_state: str, epoch:
     print(f"reported {report_state} {event_id}", flush=True)
 
 
+def _this_run(driver: str) -> str:
+    # 日志按次追加。只看最近一次 driver start 之后的内容，避免读到上一轮的 EVAL_DONE。
+    marker = driver.rfind("driver start ")
+    return driver[marker:] if marker >= 0 else driver
+
+
 def once(state: dict, reporter: ResearchDeskReporter) -> bool:
-    driver = DRIVER_LOG.read_text(encoding="utf-8", errors="replace") if DRIVER_LOG.is_file() else ""
+    raw = DRIVER_LOG.read_text(encoding="utf-8", errors="replace") if DRIVER_LOG.is_file() else ""
+    driver = _this_run(raw)
     fold = _current_fold(driver)
     log_path = _latest_training_log(fold)
     rows = _parse_epochs(log_path.read_text(encoding="utf-8", errors="replace")) if log_path else []
